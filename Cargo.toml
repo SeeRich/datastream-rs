@@ -7,4 +7,4 @@ edition = "2021"
 
 [dependencies]
 crossbeam-channel = "0.5"
-parking_lot = { version = "0.12.1", features = ["deadlock_detection", "hardware-lock-elision"] }
+parking_lot = { version = "0.12", features = ["deadlock_detection", "hardware-lock-elision"] }

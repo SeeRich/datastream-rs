@@ -2,9 +2,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use datastream_rs::{
+    datablock::{NullBlock, SharedBlock},
     datastream::{
-        DataBlock, DataBlockConnectable, DataBlockProcessable, DataBlockStreamable, DataStream,
-        DataStreamThreadedBuffer, NullBlock, WritableDataBlock,
+        DataBlockConnectable, DataBlockProcessable, DataBlockStreamable, DataStream,
+        DataStreamThreadedBuffer,
     },
     utilities,
 };
@@ -14,12 +15,12 @@ pub struct ReadOnlyDataStream {
 }
 
 impl DataBlockProcessable for ReadOnlyDataStream {
-    fn process_block(&mut self, db: &DataBlock) -> Option<DataBlock> {
-        if db.is_end_of_processing() {
+    fn process_block(&mut self, db: &SharedBlock) -> Option<SharedBlock> {
+        if db.is_type::<NullBlock>() {
             return None;
         }
 
-        if let Some(&ref _data) = db.get_as::<Vec<u8>>() {
+        if let Ok(_) = db.read::<Vec<u8>>() {
             self.throughput_blocks += 1;
         }
 
@@ -42,15 +43,15 @@ pub struct ThroughputMonitor {
 }
 
 impl DataBlockProcessable for ThroughputMonitor {
-    fn process_block(&mut self, db: &DataBlock) -> Option<DataBlock> {
-        if db.is_end_of_processing() {
+    fn process_block(&mut self, db: &SharedBlock) -> Option<SharedBlock> {
+        if db.is_type::<NullBlock>() {
             return None;
         }
 
         self.throughput_blocks += 1;
 
-        if let Some(&ref data) = db.get_as::<Vec<u8>>() {
-            self.throughput_bytes += data.len();
+        if let Ok(val) = db.read::<Vec<u8>>() {
+            self.throughput_bytes += val.len();
         }
 
         self.process_throughput();
@@ -88,7 +89,7 @@ impl Drop for ThroughputMonitor {
 }
 
 fn main() {
-    let num_streams = 30;
+    let num_streams = 5;
     let num_blocks = 10000000;
 
     let mut buf = DataStreamThreadedBuffer::new(100);
@@ -103,15 +104,13 @@ fn main() {
     for _ in 1..=num_blocks {
         let vec = vec![1u8; 16384];
         // Create a new writable block and push it into the thread buffer
-        let mut wb = WritableDataBlock::new();
-        wb.set_data(vec);
-        buf.push_block(&wb.get_as_data_block::<Vec<u8>>());
+        let db = SharedBlock::new::<Vec<u8>>(vec);
+        buf.push_block(&db);
     }
 
     // Push a end of processing block into the thread buffer
-    let mut eop = WritableDataBlock::new();
-    eop.set_end_of_processing(true);
-    buf.push_block(&eop.get_as_data_block::<NullBlock>());
+    let eop = SharedBlock::new(NullBlock {});
+    buf.push_block(&eop);
 
-    println!("Program Exiting...");
+    println!("Example Exiting...");
 }
