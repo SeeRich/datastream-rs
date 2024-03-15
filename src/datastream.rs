@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use log::{debug, trace, warn};
+use log::{debug, trace};
 use parking_lot::Mutex;
 use rtrb::RingBuffer;
 
@@ -59,26 +59,23 @@ impl<T: 'static> Action<T> {
     }
 }
 
+pub trait Actionable<T> {
+    fn connect(&mut self, callback: Box<dyn FnMut(&T) + Send>);
+}
+
 pub trait DataBlockStreamable<Input: Send + Clone, Output: Send + Clone> {
     fn push_block(&self, sb: &SharedBlock<Input>);
 }
 
-// Utility function used to connect two DataStreams
-pub fn connect<
-    Input1: Send + Clone,
-    Output1: Send + Clone + 'static,
-    Output2: Send + Clone + 'static,
->(
-    upstream: &mut DataStream<Input1, Output1>,
-    downstream: DataStream<Output1, Output2>,
-) -> DataStream<Output1, Output2> {
+// Utility function used to connect something actionable
+pub fn connect<UOut: Send + Clone + 'static, DOut: Send + Clone + 'static>(
+    upstream: &mut dyn Actionable<SharedBlock<UOut>>,
+    downstream: DataStream<UOut, DOut>,
+) -> DataStream<UOut, DOut> {
     let ds = downstream.clone();
-    upstream
-        .action
-        .lock()
-        .connect(Box::new(move |block: &SharedBlock<Output1>| {
-            ds.push_block(block);
-        }));
+    upstream.connect(Box::new(move |block: &SharedBlock<UOut>| {
+        ds.push_block(block);
+    }));
     downstream
 }
 
@@ -116,6 +113,14 @@ impl<Input: Send + Clone, Output: Send + Clone + 'static> DataBlockStreamable<In
     }
 }
 
+impl<Input: Send + Clone, Output: Send + Clone + 'static> Actionable<SharedBlock<Output>>
+    for DataStream<Input, Output>
+{
+    fn connect(&mut self, callback: Box<dyn FnMut(&SharedBlock<Output>) + Send>) {
+        self.action.lock().connect(callback);
+    }
+}
+
 impl<Input: Send + Clone, Output: Send + Clone> Drop for DataStream<Input, Output> {
     fn drop(&mut self) {
         if cfg!(debug_assertions) {
@@ -124,32 +129,31 @@ impl<Input: Send + Clone, Output: Send + Clone> Drop for DataStream<Input, Outpu
     }
 }
 
-pub struct DataStreamThreadedBuffer {
+#[derive(Clone)]
+pub struct DataStreamThreadedBuffer<Input: Send + Clone + Sync + 'static> {
     handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+    action: Action<SharedBlock<Input>>,
 }
 
-impl DataStreamThreadedBuffer {
-    pub fn new<
-        Input: Send + Clone + 'static,
-        Common: Send + Clone + Sync + 'static,
-        Output: Send + Clone + 'static,
-    >(
-        upstream: DataStream<Input, Common>,
-        downstream: DataStream<Common, Output>,
+impl<Input: Send + Clone + Sync + 'static> DataStreamThreadedBuffer<Input> {
+    pub fn new<T: Send + Clone + 'static>(
+        upstream: DataStream<T, Input>,
+        // downstream: DataStream<Common, Output>,
         max_blocks: usize,
-    ) -> DataStreamThreadedBuffer {
+    ) -> DataStreamThreadedBuffer<Input> {
         // Create ring buffer
         let (mut producer, mut consumer) = RingBuffer::new(max_blocks);
 
+        // Create action
+        let action = Action::<SharedBlock<Input>>::new();
+        let act = action.clone();
+
         // Connect to the upstream action
-        upstream
-            .action
-            .lock()
-            .connect(Box::new(move |block: &SharedBlock<Common>| {
-                while producer.push(block.clone()).is_err() {
-                    trace!("DataStreamThreadedBuffer: waiting to push block...")
-                }
-            }));
+        upstream.action.lock().connect(Box::new(move |block| {
+            while producer.push(block.clone()).is_err() {
+                trace!("DataStreamThreadedBuffer: waiting to push block...")
+            }
+        }));
 
         // Spawn the thread that will receive blocks and push them downstream
         let handle = Some(thread::spawn(move || {
@@ -160,8 +164,8 @@ impl DataStreamThreadedBuffer {
                     continue;
                 };
 
-                let sb: SharedBlock<Common> = consumer.pop().unwrap();
-                downstream.push_block(&sb.clone());
+                let sb: SharedBlock<Input> = consumer.pop().unwrap();
+                act.trigger(&sb);
 
                 if sb.is_eof() {
                     debug!("DataStreamThreadedBuffer - EOF received");
@@ -172,6 +176,7 @@ impl DataStreamThreadedBuffer {
 
         DataStreamThreadedBuffer {
             handle: Arc::new(Mutex::new(handle)),
+            action,
         }
     }
 
@@ -185,7 +190,15 @@ impl DataStreamThreadedBuffer {
     }
 }
 
-impl Drop for DataStreamThreadedBuffer {
+impl<Input: Send + Clone + Sync + 'static> Actionable<SharedBlock<Input>>
+    for DataStreamThreadedBuffer<Input>
+{
+    fn connect(&mut self, callback: Box<dyn FnMut(&SharedBlock<Input>) + Send>) {
+        self.action.connect(callback);
+    }
+}
+
+impl<Input: Send + Clone + Sync + 'static> Drop for DataStreamThreadedBuffer<Input> {
     fn drop(&mut self) {
         self.join();
     }

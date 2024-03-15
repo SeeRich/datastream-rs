@@ -121,26 +121,26 @@ fn main() {
     );
 
     // Create parent datastream
-    let mut ds = DataStream::new(ReadOnlyDataStream::create());
+    let input = DataStream::new(ReadOnlyDataStream::create());
+
+    // Add a thread buffer directly after input
+    let mut buf1 = DataStreamThreadedBuffer::new(input.clone(), 500);
 
     // Create a chain of datastreams
-    for _ in 1..=3 {
-        ds = connect(&mut ds, DataStream::new(ReadOnlyDataStream::create()));
-    }
+    let mut ds = connect(&mut buf1, DataStream::new(ReadOnlyDataStream::create()));
+    ds = connect(&mut ds, DataStream::new(ReadOnlyDataStream::create()));
+    ds = connect(&mut ds, DataStream::new(ReadOnlyDataStream::create()));
 
-    // Create another datastream
-    let mut ds2 = DataStream::new(ReadOnlyDataStream::create());
-
-    // Add a thread buffer between ds and ds2
-    let buf = DataStreamThreadedBuffer::new(ds.clone(), ds2.clone(), 500);
+    // Add a another thread buffer
+    let mut buf2 = DataStreamThreadedBuffer::new(ds.clone(), 500);
 
     // Create a chain of datastreams
-    for _ in 1..=3 {
-        ds2 = connect(&mut ds2, DataStream::new(ReadOnlyDataStream::create()));
-    }
+    ds = connect(&mut buf2, DataStream::new(ReadOnlyDataStream::create()));
+    ds = connect(&mut ds, DataStream::new(ReadOnlyDataStream::create()));
+    ds = connect(&mut ds, DataStream::new(ReadOnlyDataStream::create()));
 
     // Connect throughput monitor
-    connect(&mut ds2, DataStream::new(ThroughputMonitor::create()));
+    connect(&mut ds, DataStream::new(ThroughputMonitor::create()));
 
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
@@ -157,14 +157,15 @@ fn main() {
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        ds.push_block(&db);
+        input.push_block(&db);
     }
 
     // Push a end of processing block into the thread buffer
-    ds.push_block(&SharedBlock::new_event(DataBlockEvent::Eof));
+    input.push_block(&SharedBlock::new_event(DataBlockEvent::Eof));
 
     // Wait for the thread buffer to finish processing
-    buf.join();
+    buf1.join();
+    buf2.join();
 
     println!("Example Exiting...");
 }

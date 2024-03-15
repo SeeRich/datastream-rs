@@ -57,10 +57,11 @@ fn main() {
     let ds4 = DataStream::new(PlusXDataStream::create(4));
 
     connect(&mut ds1.clone(), ds2.clone());
-    println!("ds1 and ds2 connected");
+
     // Add a thread buffer between ds2 and ds3
-    let tb = DataStreamThreadedBuffer::new(ds2.clone(), ds3.clone(), 100);
-    println!("ds2 and ds3 connected");
+    let tb = DataStreamThreadedBuffer::new(ds2.clone(), 100);
+    connect(&mut tb.clone(), ds3.clone());
+
     connect(&mut ds3.clone(), ds4.clone());
 
     let running = Arc::new(AtomicBool::new(true));
