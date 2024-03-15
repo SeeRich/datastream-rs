@@ -1,188 +1,194 @@
 use std::fmt;
-use std::ops::DerefMut;
-use std::option::Option;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use log::{debug, trace, warn};
+use parking_lot::Mutex;
+use rtrb::RingBuffer;
 
-use crate::datablock::{NullBlock, SharedBlock};
+use crate::datablock::SharedBlock;
 
-pub trait DataBlockConnectable {
-    fn connect(&mut self, downstream: DataStream) -> Arc<Mutex<DataStream>>;
-}
-
-pub trait DataBlockProcessable: Send {
-    fn process_block(&mut self, data_block: &SharedBlock) -> Option<SharedBlock>;
+pub trait DataBlockProcessable<Input: Send + Clone, Output: Send + Clone>: Send + Sync {
+    fn process_block(&mut self, sb: &SharedBlock<Input>) -> SharedBlock<Output>;
 
     fn get_name(&self) -> &'static str {
         std::any::type_name::<Self>()
     }
 }
 
-impl fmt::Debug for dyn DataBlockProcessable {
+impl<Input: Send + Clone, Output: Send + Clone> fmt::Debug
+    for dyn DataBlockProcessable<Input, Output>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = self.get_name();
         write!(f, "{}", name)
     }
 }
 
-pub trait DataBlockStreamable: DataBlockProcessable {
-    fn push_block(&self, block: &SharedBlock);
+type Callback<T> = Box<dyn FnMut(&T) + Send>;
+
+// Action struct used to connect dataflow between DataStreams
+#[derive(Clone)]
+pub struct Action<T> {
+    callbacks: Arc<Mutex<Vec<Callback<T>>>>,
 }
 
-pub struct DataStream {
-    processor: Arc<Mutex<dyn DataBlockProcessable>>,
-    downstream: Option<Arc<Mutex<DataStream>>>,
+impl<T: 'static> Default for Action<T> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-impl DataStream {
-    pub fn new(processor: Arc<Mutex<dyn DataBlockProcessable>>) -> DataStream {
+impl<T: 'static> Action<T> {
+    pub fn new() -> Self {
+        Self {
+            callbacks: Arc::new(Mutex::new(vec![])),
+        }
+    }
+
+    pub fn connect(&mut self, callback: Box<dyn FnMut(&T) + Send>) {
+        self.callbacks.lock().push(Box::new(callback));
+    }
+
+    pub fn trigger(&self, value: &T) {
+        let mut callbacks = self.callbacks.lock();
+        for callback in callbacks.iter_mut() {
+            callback(value);
+        }
+    }
+}
+
+pub trait DataBlockStreamable<Input: Send + Clone, Output: Send + Clone> {
+    fn push_block(&self, sb: &SharedBlock<Input>);
+}
+
+// Utility function used to connect two DataStreams
+pub fn connect<
+    Input1: Send + Clone,
+    Output1: Send + Clone + 'static,
+    Output2: Send + Clone + 'static,
+>(
+    upstream: &mut DataStream<Input1, Output1>,
+    downstream: DataStream<Output1, Output2>,
+) -> DataStream<Output1, Output2> {
+    let ds = downstream.clone();
+    upstream
+        .action
+        .lock()
+        .connect(Box::new(move |block: &SharedBlock<Output1>| {
+            ds.push_block(block);
+        }));
+    downstream
+}
+
+#[derive(Clone)]
+pub struct DataStream<Input: Send + Clone, Output: Send + Clone> {
+    processor: Arc<Mutex<dyn DataBlockProcessable<Input, Output>>>,
+    pub action: Arc<Mutex<Action<SharedBlock<Output>>>>,
+}
+
+impl<Input: Send + Clone, Output: Send + Clone> fmt::Debug for DataStream<Input, Output> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DataStream {{ processor: {:p} }}", self.processor)
+    }
+}
+
+impl<Input: Send + Clone, Output: Send + Clone + 'static> DataStream<Input, Output> {
+    pub fn new(
+        processor: Arc<Mutex<dyn DataBlockProcessable<Input, Output>>>,
+    ) -> DataStream<Input, Output> {
         DataStream {
             processor: processor.clone(),
-            downstream: None,
-        }
-    }
-
-    pub fn connect(
-        upstream: &mut Arc<Mutex<DataStream>>,
-        downstream: DataStream,
-    ) -> Arc<Mutex<DataStream>> {
-        return upstream.lock().unwrap().deref_mut().connect(downstream);
-    }
-}
-
-impl DataBlockConnectable for DataStream {
-    fn connect(&mut self, downstream: DataStream) -> Arc<Mutex<DataStream>> {
-        self.downstream = Some(Arc::new(Mutex::new(downstream)));
-        return self.downstream.as_mut().unwrap().clone();
-    }
-}
-
-impl DataBlockStreamable for DataStream {
-    fn push_block(&self, block: &SharedBlock) {
-        if let Some(ref ds) = self.downstream {
-            let mut guard = ds.lock().expect("Lock is poisoned");
-            // Let the downstream DataStream process the data block.
-            if let Some(ref processed) = guard.process_block(block) {
-                // Push the processed/transformed block downstream
-                guard.push_block(processed);
-            } else {
-                // Push the original block downstream
-                guard.push_block(block);
-            }
+            action: Arc::new(Mutex::new(Action::new())),
         }
     }
 }
 
-impl DataBlockProcessable for DataStream {
-    fn process_block(&mut self, data_block: &SharedBlock) -> Option<SharedBlock> {
-        let mut guard = self.processor.lock().expect("Lock is poisoned");
-        guard.process_block(data_block)
+impl<Input: Send + Clone, Output: Send + Clone + 'static> DataBlockStreamable<Input, Output>
+    for DataStream<Input, Output>
+{
+    fn push_block(&self, sb: &SharedBlock<Input>) {
+        // Let the processor process the data block and then pass the output to the action
+        let mut guard = self.processor.lock();
+        let output = guard.process_block(sb);
+        self.action.lock().trigger(&output);
     }
 }
 
-impl Drop for DataStream {
+impl<Input: Send + Clone, Output: Send + Clone> Drop for DataStream<Input, Output> {
     fn drop(&mut self) {
         if cfg!(debug_assertions) {
-            println!(
-                "Drop: {:?}",
-                self.processor
-                    .lock()
-                    .expect("DataStream::drop mutex is poisoned")
-            )
+            trace!("Drop: {:?}", self.processor.lock())
         }
     }
 }
 
 pub struct DataStreamThreadedBuffer {
-    sender: Sender<SharedBlock>,
-    receiver: Receiver<SharedBlock>,
-    thread_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
-    downstream: Option<Arc<Mutex<DataStream>>>,
+    handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl DataStreamThreadedBuffer {
-    pub fn new(max_blocks: usize) -> DataStreamThreadedBuffer {
-        let (s, r) = bounded(max_blocks);
-        DataStreamThreadedBuffer {
-            sender: s,
-            receiver: r,
-            thread_handle: Arc::new(Mutex::new(None)),
-            downstream: None,
-        }
-    }
+    pub fn new<
+        Input: Send + Clone + 'static,
+        Common: Send + Clone + Sync + 'static,
+        Output: Send + Clone + 'static,
+    >(
+        upstream: DataStream<Input, Common>,
+        downstream: DataStream<Common, Output>,
+        max_blocks: usize,
+    ) -> DataStreamThreadedBuffer {
+        // Create ring buffer
+        let (mut producer, mut consumer) = RingBuffer::new(max_blocks);
 
-    fn run(
-        downstream: Arc<Mutex<DataStream>>,
-        handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
-        receiver: Receiver<SharedBlock>,
-    ) {
-        // println!("DataStreamThreadedBuffer::creating thread");
-        *handle.lock().expect("Thread handle mutex is poisoned") =
-            Some(thread::spawn(move || loop {
-                let result = receiver.recv();
-                if result.is_err() {
-                    println!("DataStreamThreadedBuffer::recv block result error");
-                    break;
-                }
-                let block = result.unwrap();
-                let mut guard = downstream.lock().expect("Lock is poisoned");
-                if let Some(ref processed_block) = guard.process_block(&block) {
-                    guard.push_block(processed_block);
-                } else {
-                    guard.push_block(&block);
-                }
-
-                if block.is_type::<NullBlock>() {
-                    break;
+        // Connect to the upstream action
+        upstream
+            .action
+            .lock()
+            .connect(Box::new(move |block: &SharedBlock<Common>| {
+                while producer.push(block.clone()).is_err() {
+                    trace!("DataStreamThreadedBuffer: waiting to push block...")
                 }
             }));
-    }
-}
 
-impl DataBlockConnectable for DataStreamThreadedBuffer {
-    fn connect(&mut self, downstream: DataStream) -> Arc<Mutex<DataStream>> {
-        self.downstream = Some(Arc::new(Mutex::new(downstream)));
+        // Spawn the thread that will receive blocks and push them downstream
+        let handle = Some(thread::spawn(move || {
+            loop {
+                // See if we have a block to process
+                if consumer.peek().is_err() {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
 
-        // Start the thread for processing blocks
-        DataStreamThreadedBuffer::run(
-            self.downstream.as_mut().unwrap().clone(),
-            self.thread_handle.clone(),
-            self.receiver.clone(),
-        );
+                let sb: SharedBlock<Common> = consumer.pop().unwrap();
+                downstream.push_block(&sb.clone());
 
-        return self.downstream.as_mut().unwrap().clone();
-    }
-}
+                if sb.is_eof() {
+                    debug!("DataStreamThreadedBuffer - EOF received");
+                    break;
+                }
+            }
+        }));
 
-impl DataBlockStreamable for DataStreamThreadedBuffer {
-    fn push_block(&self, block: &SharedBlock) {
-        if let Err(_err) = self.sender.send(block.clone()) {
-            println!("DataStreamThreadedBuffer: failed to push_block...")
+        DataStreamThreadedBuffer {
+            handle: Arc::new(Mutex::new(handle)),
         }
     }
-}
 
-impl DataBlockProcessable for DataStreamThreadedBuffer {
-    fn process_block(&mut self, _data_block: &SharedBlock) -> Option<SharedBlock> {
-        // No processing
-        None
+    pub fn join(&self) {
+        if let Some(handle) = self.handle.lock().take() {
+            handle
+                .join()
+                .expect("DataStreamThreadedBuffer::join - join failed");
+            debug!("DataStreamThreadedBuffer - joined");
+        }
     }
 }
 
 impl Drop for DataStreamThreadedBuffer {
     fn drop(&mut self) {
-        if cfg!(debug_assertions) {
-            println!("DataStreamThreadedBuffer::drop");
-        }
-        let mut lock = self
-            .thread_handle
-            .lock()
-            .expect("DataStreamThreadedBuffer::drop - poisoned mutex");
-        if let Some(th) = lock.take() {
-            th.join()
-                .expect("DataStreamThreadedBuffer::drop - join failed");
-        }
+        self.join();
     }
 }
+
+assert_impl_all!(DataStream<u32, u64>: Send, Sync, Clone);
