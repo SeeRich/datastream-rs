@@ -67,9 +67,9 @@ impl DataBlockProcessable<Input, Output> for ThroughputMonitor {
 
         self.throughput_blocks += 1;
 
-        let data = sb.read();
-        let val = data.data.as_ref().unwrap();
-        self.throughput_bytes += val.len();
+        if let Some(data) = sb.data() {
+            self.throughput_bytes += data.len();
+        }
 
         self.process_throughput();
 

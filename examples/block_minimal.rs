@@ -4,8 +4,7 @@ use log::info;
 use datastream_rs::datablock::{SharedBlock, WritableBlock};
 
 fn example_readonly(sb: SharedBlock<u64>) -> SharedBlock<u64> {
-    let db = sb.read();
-    if let Some(data) = &db.data {
+    if let Some(data) = sb.data() {
         info!("Read Only: {}", data);
     }
     sb.clone()

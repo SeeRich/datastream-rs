@@ -6,6 +6,7 @@ pub enum DataBlockEvent {
     Eof,
 }
 
+#[derive(Clone)]
 pub struct DataBlock<T: Send + Clone> {
     event: Option<DataBlockEvent>,
     pub data: Option<T>,
@@ -45,58 +46,56 @@ impl<T: Send + Clone> WritableBlock<T> {
 
     pub fn to_readable(&self) -> SharedBlock<T> {
         SharedBlock {
-            inner: self.inner.clone(),
+            inner: Arc::new(self.inner.read().clone()),
         }
     }
 }
 
 pub struct SharedBlock<T: Send + Clone> {
-    inner: Arc<RwLock<DataBlock<T>>>,
+    inner: Arc<DataBlock<T>>,
 }
 
 impl<T: Send + Clone> SharedBlock<T> {
     pub fn new(val: T) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(DataBlock {
+            inner: Arc::new(DataBlock {
                 event: None,
                 data: Some(val),
-            })),
+            }),
         }
     }
 
     pub fn new_event(event: DataBlockEvent) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(DataBlock {
+            inner: Arc::new(DataBlock {
                 event: Some(event),
                 data: None,
-            })),
+            }),
         }
     }
 
     pub fn has_data(&self) -> bool {
-        self.inner.read().data.is_some()
+        self.inner.data.is_some()
     }
 
     pub fn is_eof(&self) -> bool {
         self.inner
-            .read()
             .event
             .as_ref()
             .map_or_else(|| false, |e| *e == DataBlockEvent::Eof)
     }
 
-    pub fn read(&self) -> RwLockReadGuard<'_, DataBlock<T>> {
-        self.inner.read()
+    pub fn data(&self) -> Option<&T> {
+        self.inner.data.as_ref()
     }
 
     /// Copies the data into a new WritableBlock
     pub fn to_writable(&self) -> WritableBlock<T> {
         // Make a copy of data
-        let val = self.inner.read();
         WritableBlock {
             inner: Arc::new(RwLock::new(DataBlock {
-                event: val.event.clone(),
-                data: val.data.clone(),
+                event: self.inner.event.clone(),
+                data: self.inner.data.clone(),
             })),
         }
     }
