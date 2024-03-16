@@ -198,10 +198,10 @@ impl<Input: Send + Clone + Sync + 'static> Actionable<SharedBlock<Input>>
     }
 }
 
-impl<Input: Send + Clone + Sync + 'static> Drop for DataStreamThreadedBuffer<Input> {
-    fn drop(&mut self) {
-        self.join();
-    }
-}
+// impl<Input: Send + Clone + Sync + 'static> Drop for DataStreamThreadedBuffer<Input> {
+//     fn drop(&mut self) {
+//         self.join();
+//     }
+// }
 
 assert_impl_all!(DataStream<u32, u64>: Send, Sync, Clone);
