@@ -33,6 +33,15 @@ run() {
         done
     done
     echo
+    echo "## Realistic source: the producer writes every block (eff = unique / producer alone)"
+    for cfg in "4096 4" "8192 4" "65536 4" "4096 8"; do
+        set -- $cfg
+        n=$((4 * 1024 * 1024 * 1024 / $1))
+        for s in alloc recycle; do
+            median "$BIN/throughput_monitor" --blocksize "$1" --consumers "$2" --numblocks "$n" --source "$s"
+        done
+    done
+    echo
     echo "## Transport overhead, no reads (src = blocks/s the pipeline can move)"
     for c in 1 4 8; do
         median "$BIN/throughput_monitor" --blocksize 4096 --consumers "$c" --numblocks 2000000 --noread

@@ -287,12 +287,16 @@ type Outputs<T> = Arc<Mutex<Vec<Box<dyn Downstream<T>>>>>;
 /// Settings for a [`ThreadedBuffer`].
 #[derive(Clone, Copy, Debug)]
 pub struct BufferOptions {
-    /// Queue capacity in blocks (rounded up to a power of two).
+    /// Queue capacity in blocks (rounded up to a power of two): how far the slowest consumer
+    /// may fall behind before the producer waits.
+    ///
+    /// The default suits most pipelines; there is no need to size it to the block size. Blocks
+    /// are dropped as soon as every consumer has passed them, so memory in flight follows how far
+    /// consumers actually lag, not this capacity.
     ///
     /// When the machine has more runnable threads than cores, broadcast throughput can drop
     /// sharply: each trip around the queue can cost a scheduler time slice. A deeper queue makes
-    /// fewer trips (8× deeper measured 7× faster under load), at the cost of more blocks in
-    /// flight. Reserving cores for the pipeline avoids the problem entirely.
+    /// fewer trips, but reserving cores for the pipeline is the real fix.
     pub depth: usize,
     /// How idle threads wait for work.
     pub wait: WaitStrategy,

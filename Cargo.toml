@@ -17,6 +17,8 @@ deadlock_detection = ["parking_lot/deadlock_detection"]
 
 [dev-dependencies]
 clap = { version = "4.5.3", features = ["derive"] }
+# Examples and benchmarks use mimalloc; the library leaves the allocator to the application.
+mimalloc = { version = "0.1", default-features = false }
 ctrlc = "3.4.4"
 env_logger = "0.11.3"
 

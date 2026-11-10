@@ -4,6 +4,23 @@
 //! subscribers, so fan-out costs one write per item regardless of the number of subscribers, and
 //! readers borrow items without touching any reference count.
 //!
+//! ```text
+//!  sequence:  ... 96 ........ 112 ...... 120 ......... 135 | 136 ...
+//!             ---------------+---------+------------------+---------------
+//!   slot:     emptied        | done by | being read       | free for the
+//!             (block dropped)| all,    | by at least      | producer to
+//!                            | not yet | one subscriber   | write next
+//!                            | emptied |                  |
+//!                            ^         ^                  ^
+//!                    reclaimed      slowest cursor     published
+//! ```
+//!
+//! The producer writes at `published`. Each subscriber reads in place up to `published` and
+//! moves its own cursor forward. Every `RELEASE_EVERY` items the producer looks at the slowest
+//! cursor and empties all slots behind it, so a block is dropped soon after its last reader is
+//! done, not when its slot is reused a whole ring later. Memory in flight follows how far the
+//! subscribers actually lag, whatever the capacity.
+//!
 //! # Safety argument
 //!
 //! Sequence numbers increase forever; item `s` lives in slot `s & mask`.
@@ -18,6 +35,9 @@
 //! - The producer overwrites slot `s & mask` (item `s - cap`) only after loading every active
 //!   cursor (Acquire) and seeing all of them `> s - cap`, so every read of the old item
 //!   happens-before the overwrite.
+//! - The producer empties slots early (`reclaim`) under the same condition: only items below the
+//!   minimum active cursor, loaded with Acquire. It tracks the lowest slot not yet emptied and
+//!   never goes below `next - cap`, whose slots already hold newer items.
 //! - A subscriber that goes away sets its cursor to `usize::MAX` after its last read, which
 //!   removes it from the minimum.
 //!
@@ -119,9 +139,10 @@ pub enum WaitStrategy {
     /// Spin briefly, then yield to the scheduler between checks. Still burns a core when idle.
     Yield,
     /// Spin briefly, then sleep until the producer wakes this thread. The producer only wakes a
-    /// sleeper once at least `batch` items are waiting for it, so subscribers drain in bursts
-    /// instead of paying for a wakeup per item. If the stream pauses with fewer than `batch`
-    /// items pending, the sleeper wakes on its own after at most `timeout`.
+    /// sleeper once at least `batch` items are waiting for it (capped at half the queue depth),
+    /// so subscribers drain in bursts instead of paying for a wakeup per item. If the stream
+    /// pauses with fewer than `batch` items pending, the sleeper wakes on its own after at most
+    /// `timeout`.
     Block { batch: usize, timeout: Duration },
     /// Sleep for a fixed interval whenever there is nothing to do. Caps throughput at roughly
     /// `depth` blocks per interval when consumers are cheap.
@@ -166,6 +187,10 @@ struct Ring<T> {
     sleepers: CachePadded<AtomicUsize>,
     closed: AtomicBool,
     wait: WaitStrategy,
+    /// For `Block`: wake a sleeper once this many items wait for it. Capped at half the capacity,
+    /// because a sleeper can never have more than `capacity` items waiting: an unreachable batch
+    /// would leave it asleep until its timeout while the producer waits for it.
+    wake_batch: usize,
 }
 
 // SAFETY: items are moved in by the producer (T: Send) and read through `&T` by several
@@ -215,6 +240,10 @@ pub(crate) fn ring<T>(
             .collect(),
         mask: capacity - 1,
         release_mask: RELEASE_EVERY.min(capacity / 2) - 1,
+        wake_batch: match wait {
+            WaitStrategy::Block { batch, .. } => batch.clamp(1, capacity / 2),
+            _ => 1,
+        },
         published: CachePadded::new(AtomicUsize::new(0)),
         cursors: (0..subscribers)
             .map(|_| {
@@ -241,6 +270,7 @@ pub(crate) fn ring<T>(
             ring,
             next: 0,
             min_cursor: 0,
+            reclaimed: 0,
         },
         subs,
     )
@@ -250,6 +280,8 @@ pub(crate) struct Producer<T> {
     ring: Arc<Ring<T>>,
     next: usize,
     min_cursor: usize,
+    /// Slots of all items below this have been emptied (or overwritten).
+    reclaimed: usize,
 }
 
 impl<T> Producer<T> {
@@ -277,18 +309,43 @@ impl<T> Producer<T> {
         // Acquire loads), so nobody holds a reference into this slot.
         unsafe { ring.slots[seq & ring.mask].write(Some(value)) };
         self.next = seq + 1;
+        // That write dropped item `seq - capacity` if its slot still held it.
+        self.reclaimed = self.reclaimed.max(self.next.saturating_sub(capacity));
 
-        if let WaitStrategy::Block { batch, .. } = ring.wait {
+        if let WaitStrategy::Block { .. } = ring.wait {
             // SeqCst pairs with the subscriber's sleeping/sleepers/published sequence: either it
             // sees this item before parking, or we see it as a sleeper here.
             ring.published.store(self.next, Ordering::SeqCst);
             if ring.sleepers.load(Ordering::SeqCst) > 0 {
-                ring.wake(self.next, batch.max(1));
+                ring.wake(self.next, ring.wake_batch);
             }
         } else {
             ring.published.store(self.next, Ordering::Release);
         }
+        if self.next & ring.release_mask == 0 {
+            self.reclaim();
+        }
         Ok(())
+    }
+
+    /// Drops every item all subscribers are done with, instead of keeping it until its slot is
+    /// reused a whole ring later. Memory in flight then follows how far the subscribers actually
+    /// lag, not the ring's capacity: when they keep up, recently freed buffers are reused while
+    /// still in cache, whatever the depth.
+    fn reclaim(&mut self) {
+        let ring = &*self.ring;
+        let min = ring.min_cursor();
+        if min == GONE {
+            return;
+        }
+        self.min_cursor = min;
+        while self.reclaimed < min {
+            // SAFETY: every active subscriber is past this item (Acquire loads above), the same
+            // condition that allows overwriting its slot. Items below `next - capacity` were
+            // already overwritten, and `reclaimed` never points below them.
+            unsafe { ring.slots[self.reclaimed & ring.mask].write(None) };
+            self.reclaimed += 1;
+        }
     }
 
     /// Wakes every sleeping subscriber regardless of batch size, e.g. after the last item.
@@ -481,6 +538,42 @@ mod tests {
         assert_eq!(h.join().unwrap(), 1000);
     }
 
+    /// A wake batch larger than the ring can never be reached. If it isn't capped, a parked
+    /// subscriber only wakes on its timeout, here an hour, and the producer waits on it forever.
+    #[test]
+    fn parked_subscriber_wakes_when_batch_exceeds_capacity() {
+        let wait = WaitStrategy::Block {
+            batch: 64,
+            timeout: Duration::from_secs(3600),
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut producer, mut subs) = ring::<u64>(4, 1, wait);
+            let mut s = subs.pop().unwrap();
+            let h = thread::spawn(move || {
+                let mut n = 0;
+                s.run(
+                    || (),
+                    |_, _| {
+                        n += 1;
+                        ControlFlow::Continue(())
+                    },
+                );
+                n
+            });
+            thread::sleep(Duration::from_millis(50)); // let the subscriber park
+            for i in 0..100 {
+                producer.push(i).unwrap();
+            }
+            drop(producer);
+            done_tx.send(h.join().unwrap()).unwrap();
+        });
+        let seen = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("producer and subscriber hung: the parked subscriber was never woken");
+        assert_eq!(seen, 100);
+    }
+
     #[test]
     fn push_fails_once_all_subscribers_are_gone() {
         let (mut producer, subs) = ring::<u64>(4, 2, WaitStrategy::Yield);
@@ -513,6 +606,46 @@ mod tests {
             Arc::strong_count(&item),
             1,
             "leaked or double-dropped items"
+        );
+    }
+
+    /// Items every subscriber has finished with must be dropped long before their slots are
+    /// reused, so memory in flight follows the subscribers' lag rather than the capacity.
+    #[test]
+    fn consumed_items_are_dropped_promptly() {
+        let item = Arc::new(());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let (mut producer, mut subs) = ring::<Arc<()>>(1024, 1, WaitStrategy::Yield);
+        let mut s = subs.pop().unwrap();
+        let counter = Arc::clone(&seen);
+        let h = thread::spawn(move || {
+            s.run(
+                || (),
+                |_, _| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    ControlFlow::Continue(())
+                },
+            )
+        });
+        let mut pushed = 0;
+        while pushed < 768 {
+            for _ in 0..16 {
+                producer.push(Arc::clone(&item)).unwrap();
+                pushed += 1;
+            }
+            // Let the subscriber finish this batch, so the next one has something to drop.
+            let start = std::time::Instant::now();
+            while seen.load(Ordering::Relaxed) < pushed && start.elapsed() < Duration::from_secs(5)
+            {
+                thread::yield_now();
+            }
+        }
+        let held = Arc::strong_count(&item) - 1;
+        drop(producer);
+        h.join().unwrap();
+        assert!(
+            held <= 64,
+            "a 1024-slot ring still holds {held} of {pushed} consumed items"
         );
     }
 }

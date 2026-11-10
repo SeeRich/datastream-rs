@@ -1,5 +1,11 @@
 //! Like `stream_minimal`, but runs until Ctrl-C, then calls `finish` so every stage can flush.
 //! Run with `RUST_LOG=info`.
+
+// The library leaves the global allocator to the application. In these benchmarks mimalloc was
+// up to ~40% faster than the system allocator when the source allocates 4–8 KiB blocks.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 

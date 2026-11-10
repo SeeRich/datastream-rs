@@ -6,6 +6,12 @@
 //!   fan-out, where one DRAM fetch is shared by many readers through the last-level cache.
 //!
 //! Run with: `RUSTFLAGS="-C target-cpu=native" cargo run --release --example roofline`
+
+// The library leaves the global allocator to the application. In these benchmarks mimalloc was
+// up to ~40% faster than the system allocator when the source allocates 4–8 KiB blocks.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod common;
 
 use std::hint::black_box;

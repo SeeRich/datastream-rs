@@ -31,10 +31,13 @@ for branch in ThreadedBuffer::broadcast(&source, 4, BufferOptions::default()) {
   output type is `b`'s input type. `processor()` gives access to a stage's state, e.g. results.
 - **`SharedBlock<T>` / `WritableBlock<T>`**: data is either shared and immutable, or owned by one
   stage and mutable. `into_writable()` moves the data when you are the only holder and copies
-  otherwise; `freeze()` shares a writable block without copying.
+  otherwise; `try_into_writable()` never copies (use it to recycle buffers); `freeze()` shares a
+  writable block without copying.
 - **`ThreadedBuffer`**: a thread boundary. `broadcast(&upstream, n, options)` fans every block
   out to `n` threads through a single lock-free ring: one write per block regardless of `n`,
-  and subscribers read blocks in place without touching reference counts.
+  and subscribers read blocks in place without touching reference counts. A block is dropped
+  soon after the last subscriber is done with it, so memory in flight follows how far the
+  subscribers actually lag, not the queue depth.
 - **`WaitStrategy`**: how idle threads wait. See the benchmark results below before changing it.
 
 ## Benchmarks
@@ -45,8 +48,10 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --example throughput_monito
 scripts/bench.sh bench/my-run.txt                                                 # full matrix
 ```
 
-`throughput_monitor` broadcasts blocks from a pool larger than L3 to N consumers that each read
-every byte. It reports **unique** throughput (distinct bytes/s) and **eff**, unique throughput as
+`throughput_monitor` broadcasts blocks to N consumers that each read every byte. By default
+the blocks come from a pool larger than L3 and are never written, which isolates the consumer
+side; `--source alloc` and `--source recycle` make the producer write every block (see
+[below](#a-source-that-writes-its-blocks)). It reports **unique** throughput (distinct bytes/s) and **eff**, unique throughput as
 a fraction of one core's read speed. With broadcast, every consumer has to stream every byte
 through its own core, so one core's read speed is the ceiling, no matter how many consumers or
 how fast the memory bus is. To use the whole bus, split the data instead of broadcasting it.
@@ -69,6 +74,35 @@ both taken with an earlier read loop that capped one core at 21 GB/s): 4 KiB × 
 from 9.3 to 17.8 GB/s, 8 KiB × 4 from 15.8 to 18.9, and transport alone from 1.3 to 10.3 M
 blocks/s. A synchronous chain went from 52 to 12 ns per stage.
 
+### A source that writes its blocks
+
+A real source writes every block it sends, and usually allocates it too; `--source alloc` and
+`--source recycle` measure that. Default depth, mimalloc, 4 consumers, unique GB/s (interleaved
+runs, median of 5):
+
+| block  | allocate each block | recycle buffers |
+|--------|---------------------|-----------------|
+| 4 KiB  | 16.5                | 18.6            |
+| 8 KiB  | 16.2                | 20.4            |
+| 64 KiB | 25.2                | 26.9            |
+
+- **The producer becomes the bottleneck.** It has to write every byte the consumers read, into
+  cache lines other cores have just read, so each write first has to take the line back.
+- **Blocks are freed as soon as every consumer has passed them**, not when their slot is reused
+  a whole ring later. Before this change, memory in flight was always depth × block size (64 MiB
+  for 64 KiB blocks), and large blocks ran at about half speed: 64 KiB went from 13 to 25 GB/s
+  without any tuning.
+- **Use a modern allocator in the application.** The library leaves that choice to you; the
+  examples use mimalloc. With the system allocator, allocating 4–8 KiB blocks was up to ~40%
+  slower.
+- **Recycling buffers is optional.** It gains up to ~25% for small blocks. Keep a clone of each
+  block you send; once [`try_into_writable`](src/datablock.rs) succeeds on the oldest clone,
+  every consumer is done with it and you own the buffer again (see `Blocks::next` in
+  `throughput_monitor`).
+
+The full matrix is in [`bench/phase5.txt`](bench/phase5.txt); it was recorded while the desktop
+was busy, so its absolute numbers run lower than the tables above.
+
 ### Running alongside other work
 
 Broadcast is lockstep: the producer can only run as far ahead as the slowest consumer allows.
@@ -80,7 +114,7 @@ real reads to about 1 GB/s. That is far worse than a fair share of the CPU. What
 - **Reserve cores** for the pipeline (`taskset`, cgroup cpusets, `isolcpus`). This avoids the
   problem entirely.
 - **A deeper queue** (`BufferOptions::depth`) means fewer trips around it: depth 8192 was 7×
-  faster than 1024 under that load, at the cost of more blocks in flight.
+  faster than 1024 under that load. It only costs memory while consumers actually fall behind.
 - **Lowering the other work's priority** helped only partly (`nice 19` on the busy loops gave
   1.3–2.2 M blocks/s).
 - Changing the wait strategy did not help.

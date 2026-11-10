@@ -1,6 +1,12 @@
 //! Per-stage overhead of a synchronous (single-threaded) chain of pass-through stages.
 //!
 //! Run with: `cargo run --release --example chain_overhead -- --stages 8`
+
+// The library leaves the global allocator to the application. In these benchmarks mimalloc was
+// up to ~40% faster than the system allocator when the source allocates 4–8 KiB blocks.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::time::Instant;
 
 use clap::Parser;

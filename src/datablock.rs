@@ -26,6 +26,24 @@ impl<T> SharedBlock<T> {
         WritableBlock(Arc::unwrap_or_clone(self.0))
     }
 
+    /// Takes the payload without copying if this is the only handle to the block, and gives the
+    /// block back otherwise. It never copies, so it needs no `T: Clone`. Use it to recycle a
+    /// buffer once every reader is done with it.
+    ///
+    /// ```
+    /// use datastream_rs::SharedBlock;
+    ///
+    /// let block = SharedBlock::new(vec![1u8; 4096]);
+    /// let reader = block.clone();
+    /// let block = block.try_into_writable().unwrap_err(); // `reader` still holds it
+    /// drop(reader);
+    /// let mut buffer = block.try_into_writable().unwrap(); // only handle left: no copy
+    /// buffer.fill(2);
+    /// ```
+    pub fn try_into_writable(self) -> Result<WritableBlock<T>, Self> {
+        Arc::try_unwrap(self.0).map(WritableBlock).map_err(Self)
+    }
+
     /// Copies the payload into a new writable block, leaving this one untouched.
     pub fn to_writable(&self) -> WritableBlock<T>
     where
