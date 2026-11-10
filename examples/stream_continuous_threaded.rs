@@ -1,87 +1,70 @@
+//! Like `stream_continuous`, with a thread boundary between the second and third stages.
+//! Run with `RUST_LOG=info`.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use datastream_rs::datablock::DataBlockEvent;
-use datastream_rs::datastream::{connect, DataStreamThreadedBuffer};
 use env_logger::Builder;
 use log::info;
-use parking_lot::Mutex;
 
-use datastream_rs::{
-    datablock::SharedBlock,
-    datastream::{DataBlockProcessable, DataBlockStreamable, DataStream},
-};
+use datastream_rs::{DataStream, Emitter, Input, Processor, ThreadedBuffer, Upstream};
 
-pub struct PlusXDataStream {
+pub struct PlusX {
     x: u32,
+    blocks: usize,
 }
 
-impl PlusXDataStream {
-    pub fn create(x: u32) -> Arc<Mutex<dyn DataBlockProcessable<u32, u32>>> {
-        Arc::new(Mutex::new(PlusXDataStream { x }))
+impl PlusX {
+    fn new(x: u32) -> Self {
+        Self { x, blocks: 0 }
     }
 }
 
-impl DataBlockProcessable<u32, u32> for PlusXDataStream {
-    fn process_block(&mut self, sb: &SharedBlock<u32>) -> SharedBlock<u32> {
-        if sb.is_eof() || !sb.has_data() {
-            // Handle cleanup or final processing here
-            info!("PlusXDataStream - EOF");
-            return sb.clone();
-        }
+impl Processor for PlusX {
+    type In = u32;
+    type Out = u32;
 
-        let wb = sb.to_writable(); // Performs a copy
-        let mut db = wb.write();
-        if let Some(mut data) = &mut db.data {
-            info!("PlusXDataStream - input: {}", data);
-            data += self.x;
-            info!("PlusXDataStream - output: {}", data);
-        }
-        wb.to_readable()
+    fn process(&mut self, input: Input<'_, u32>, out: &mut Emitter<'_, u32>) {
+        self.blocks += 1;
+        let mut block = input.into_writable();
+        *block += self.x;
+        out.emit_writable(block);
+    }
+
+    fn finish(&mut self, _out: &mut Emitter<'_, u32>) {
+        info!(
+            "PlusX({}) - finished after {} blocks on thread {:?}",
+            self.x,
+            self.blocks,
+            std::thread::current().name()
+        );
     }
 }
 
-/// This example is similar to stream_minimal.rs, but it demonstrates a few additional features:
-/// 1. This example will continuously process data through a chain of DataStreams until interrupted by the user
-/// 2. When finished processing (interrupted by the user), we will push a final EOF block through the
-///     DataStreams allowing them to clean up resources/perform any final processing.
-///
-/// Notice: the process_block function is now responsible for handling the EOF block.
 fn main() {
-    // Setup logging
     Builder::from_default_env().init();
 
-    let ds1 = DataStream::new(PlusXDataStream::create(1));
-    let ds2 = DataStream::new(PlusXDataStream::create(2));
-    let ds3 = DataStream::new(PlusXDataStream::create(3));
-    let ds4 = DataStream::new(PlusXDataStream::create(4));
+    let ds1 = DataStream::new(PlusX::new(1));
+    let ds2 = DataStream::new(PlusX::new(2));
+    let ds3 = DataStream::new(PlusX::new(3));
+    let ds4 = DataStream::new(PlusX::new(4));
 
-    connect(&mut ds1.clone(), ds2.clone());
-
-    // Add a thread buffer between ds2 and ds3
-    let tb = DataStreamThreadedBuffer::new(ds2.clone(), 100);
-    connect(&mut tb.clone(), ds3.clone());
-
-    connect(&mut ds3.clone(), ds4.clone());
+    ds1.connect(&ds2);
+    // ds3 and ds4 run on the buffer's thread
+    let buffer = ThreadedBuffer::new(&ds2, 100);
+    buffer.connect(&ds3);
+    ds3.connect(&ds4);
 
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
-    ctrlc::set_handler(move || {
-        r.store(false, Ordering::SeqCst);
-    })
-    .expect("Error setting Ctrl-C handler");
+    ctrlc::set_handler(move || r.store(false, Ordering::SeqCst))
+        .expect("Error setting Ctrl-C handler");
 
     println!("Press Ctrl-C to stop");
     while running.load(Ordering::SeqCst) {
-        // Push a block of data into the first DataStream
-        ds1.push_block(&SharedBlock::new(1));
+        ds1.push(1);
     }
+    ds1.finish();
+    buffer.join();
 
-    // Push the EOF block to signal the end of the data stream
-    ds1.push_block(&SharedBlock::new_event(DataBlockEvent::Eof));
-
-    // Wait for the threads to finish
-    tb.join();
-
-    info!("stream_continuous exiting...");
+    info!("stream_continuous_threaded exiting...");
 }

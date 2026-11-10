@@ -1,26 +1,30 @@
 [package]
 name = "datastream-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-crossbeam-channel = "0.5"
+crossbeam-utils = "0.8"
 log = "0.4.21"
-parking_lot = { version = "0.12", features = [
-    "deadlock_detection",
-    "hardware-lock-elision",
-] }
-rtrb = "0.3.0"
-static_assertions = "1.1.0"
+parking_lot = "0.12"
+
+[features]
+# Enables parking_lot's deadlock detector. It adds a thread-local lookup and a linear search to
+# every lock and unlock (~37% of per-stage overhead when measured), so use it for debugging only.
+deadlock_detection = ["parking_lot/deadlock_detection"]
 
 [dev-dependencies]
 clap = { version = "4.5.3", features = ["derive"] }
 ctrlc = "3.4.4"
 env_logger = "0.11.3"
-num_cpus = "1.16.0"
 
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 
 [profile.release]
 debug = true

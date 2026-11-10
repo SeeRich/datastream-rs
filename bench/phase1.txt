@@ -1,0 +1,40 @@
+# 2026-11-09T16:36Z  920f426+dirty  Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz
+
+## Roofline
+DRAM (disjoint)    threads=1    17.73 GB/s
+DRAM (disjoint)    threads=2    28.48 GB/s
+DRAM (disjoint)    threads=4    34.40 GB/s
+DRAM (disjoint)    threads=8    38.44 GB/s
+DRAM (disjoint)    threads=16   35.34 GB/s
+L3 (shared 2 MiB)  threads=1    29.35 GB/s
+L3 (shared 2 MiB)  threads=2    59.24 GB/s
+L3 (shared 2 MiB)  threads=4   110.37 GB/s
+L3 (shared 2 MiB)  threads=8   214.35 GB/s
+L3 (shared 2 MiB)  threads=16  303.34 GB/s
+
+## Broadcast, real reads (unique = distinct bytes/s; eff = unique / single-core ceiling)
+consumers=1  block=4096   depth=1000  src=   3.64 Mblk/s  unique=  14.92 GB/s  aggregate=  14.92 GB/s  ceiling=20.9 eff=71%
+consumers=2  block=4096   depth=1000  src=   2.95 Mblk/s  unique=  12.10 GB/s  aggregate=  24.20 GB/s  ceiling=20.2 eff=60%
+consumers=4  block=4096   depth=1000  src=   3.33 Mblk/s  unique=  13.64 GB/s  aggregate=  54.55 GB/s  ceiling=20.7 eff=66%
+consumers=8  block=4096   depth=1000  src=   2.31 Mblk/s  unique=   9.47 GB/s  aggregate=  75.75 GB/s  ceiling=20.6 eff=46%
+consumers=1  block=8192   depth=1000  src=   2.09 Mblk/s  unique=  17.10 GB/s  aggregate=  17.10 GB/s  ceiling=21.0 eff=81%
+consumers=2  block=8192   depth=1000  src=   1.93 Mblk/s  unique=  15.78 GB/s  aggregate=  31.56 GB/s  ceiling=20.8 eff=76%
+consumers=4  block=8192   depth=1000  src=   1.88 Mblk/s  unique=  15.42 GB/s  aggregate=  61.68 GB/s  ceiling=21.1 eff=73%
+consumers=8  block=8192   depth=1000  src=   1.54 Mblk/s  unique=  12.59 GB/s  aggregate= 100.72 GB/s  ceiling=20.9 eff=60%
+consumers=1  block=16384  depth=1000  src=   1.20 Mblk/s  unique=  19.58 GB/s  aggregate=  19.58 GB/s  ceiling=21.1 eff=93%
+consumers=2  block=16384  depth=1000  src=   1.13 Mblk/s  unique=  18.51 GB/s  aggregate=  37.03 GB/s  ceiling=21.1 eff=88%
+consumers=4  block=16384  depth=1000  src=   1.16 Mblk/s  unique=  19.02 GB/s  aggregate=  76.07 GB/s  ceiling=21.3 eff=89%
+consumers=8  block=16384  depth=1000  src=   0.99 Mblk/s  unique=  16.24 GB/s  aggregate= 129.94 GB/s  ceiling=21.2 eff=77%
+consumers=1  block=65536  depth=1000  src=   0.32 Mblk/s  unique=  20.71 GB/s  aggregate=  20.71 GB/s  ceiling=21.4 eff=97%
+consumers=2  block=65536  depth=1000  src=   0.30 Mblk/s  unique=  19.76 GB/s  aggregate=  39.52 GB/s  ceiling=21.3 eff=93%
+consumers=4  block=65536  depth=1000  src=   0.28 Mblk/s  unique=  18.67 GB/s  aggregate=  74.69 GB/s  ceiling=21.3 eff=88%
+consumers=8  block=65536  depth=1000  src=   0.20 Mblk/s  unique=  12.98 GB/s  aggregate= 103.86 GB/s  ceiling=20.6 eff=63%
+
+## Transport overhead, no reads (src = blocks/s the pipeline can move)
+consumers=1  block=4096   depth=1000  src=  18.89 Mblk/s  unique=  77.39 GB/s  aggregate=  77.39 GB/s  ceiling=n/a eff=n/a
+consumers=4  block=4096   depth=1000  src=   1.28 Mblk/s  unique=   5.26 GB/s  aggregate=  21.02 GB/s  ceiling=n/a eff=n/a
+consumers=8  block=4096   depth=1000  src=   1.08 Mblk/s  unique=   4.42 GB/s  aggregate=  35.39 GB/s  ceiling=n/a eff=n/a
+
+## Synchronous chain overhead
+stages=1    15.8 ns/block/stage
+stages=8    12.2 ns/block/stage

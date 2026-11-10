@@ -24,6 +24,16 @@ jobs:
       - run: |
           cargo test --all --verbose  
        
+  loom:
+    name: Loom model tests (broadcast ring)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - run: cargo test --release --lib ring::loom_tests
+        env:
+          RUSTFLAGS: --cfg loom
+
   # Check formatting with rustfmt
   formatting:
     name: Cargo fmt
@@ -40,7 +50,7 @@ jobs:
           components: rustfmt
       - run: |
           cargo fmt -- --check
-          cargo clippy -- -D warnings 
+          cargo clippy --all-targets -- -D warnings 
 
       # - name: Toolchain Info
       #   run: |

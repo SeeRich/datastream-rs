@@ -1,113 +1,108 @@
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+//! Block types: [`SharedBlock`] for reading, [`WritableBlock`] for modifying.
+//!
+//! The rule the types enforce: data is either shared and immutable, or owned by exactly one stage
+//! and mutable. Converting between the two only copies when it has to.
+
+use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-#[derive(PartialEq, Clone, Debug)]
-pub enum DataBlockEvent {
-    Eof,
-}
+/// An immutable block that any number of stages and threads can read at once.
+///
+/// Cloning bumps a reference count; the payload is never copied.
+pub struct SharedBlock<T>(Arc<T>);
 
-#[derive(Clone)]
-pub struct DataBlock<T: Send + Clone> {
-    event: Option<DataBlockEvent>,
-    pub data: Option<T>,
-}
-
-#[derive(Clone)]
-pub struct WritableBlock<T: Send + Clone> {
-    inner: Arc<RwLock<DataBlock<T>>>,
-}
-
-impl<T: Send + Clone> WritableBlock<T> {
+impl<T> SharedBlock<T> {
     pub fn new(val: T) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(DataBlock {
-                event: None,
-                data: Some(val),
-            })),
-        }
+        Self(Arc::new(val))
     }
 
-    pub fn new_event(event: DataBlockEvent) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(DataBlock {
-                event: Some(event),
-                data: None,
-            })),
-        }
+    /// Takes the payload for modification. It is moved without a copy when this is the only
+    /// handle to the block (the usual case in a linear chain), and cloned otherwise.
+    pub fn into_writable(self) -> WritableBlock<T>
+    where
+        T: Clone,
+    {
+        WritableBlock(Arc::unwrap_or_clone(self.0))
     }
 
-    pub fn read(&self) -> RwLockReadGuard<'_, DataBlock<T>> {
-        self.inner.read()
+    /// Copies the payload into a new writable block, leaving this one untouched.
+    pub fn to_writable(&self) -> WritableBlock<T>
+    where
+        T: Clone,
+    {
+        WritableBlock(T::clone(&self.0))
     }
 
-    pub fn write(&self) -> RwLockWriteGuard<'_, DataBlock<T>> {
-        self.inner.write()
-    }
-
-    pub fn to_readable(&self) -> SharedBlock<T> {
-        SharedBlock {
-            inner: Arc::new(self.inner.read().clone()),
-        }
+    /// True if both handles point at the same block.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-pub struct SharedBlock<T: Send + Clone> {
-    inner: Arc<DataBlock<T>>,
-}
-
-impl<T: Send + Clone> SharedBlock<T> {
-    pub fn new(val: T) -> Self {
-        Self {
-            inner: Arc::new(DataBlock {
-                event: None,
-                data: Some(val),
-            }),
-        }
-    }
-
-    pub fn new_event(event: DataBlockEvent) -> Self {
-        Self {
-            inner: Arc::new(DataBlock {
-                event: Some(event),
-                data: None,
-            }),
-        }
-    }
-
-    pub fn has_data(&self) -> bool {
-        self.inner.data.is_some()
-    }
-
-    pub fn is_eof(&self) -> bool {
-        self.inner
-            .event
-            .as_ref()
-            .map_or_else(|| false, |e| *e == DataBlockEvent::Eof)
-    }
-
-    pub fn data(&self) -> Option<&T> {
-        self.inner.data.as_ref()
-    }
-
-    /// Copies the data into a new WritableBlock
-    pub fn to_writable(&self) -> WritableBlock<T> {
-        // Make a copy of data
-        WritableBlock {
-            inner: Arc::new(RwLock::new(DataBlock {
-                event: self.inner.event.clone(),
-                data: self.inner.data.clone(),
-            })),
-        }
-    }
-}
-
-impl<T: Send + Clone> Clone for SharedBlock<T> {
+impl<T> Clone for SharedBlock<T> {
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
+        Self(Arc::clone(&self.0))
     }
 }
 
-assert_impl_all!(SharedBlock<u32>: Send, Sync, Clone);
-assert_impl_all!(DataBlock<u32>: Send, Sync);
+impl<T> Deref for SharedBlock<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for SharedBlock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SharedBlock").field(&*self.0).finish()
+    }
+}
+
+/// A block owned by a single stage, free to modify through `DerefMut`.
+///
+/// [`freeze`](Self::freeze) turns it into a [`SharedBlock`] without copying the payload.
+pub struct WritableBlock<T>(T);
+
+impl<T> WritableBlock<T> {
+    pub fn new(val: T) -> Self {
+        Self(val)
+    }
+
+    /// Makes the block shareable. The payload is moved, not copied.
+    pub fn freeze(self) -> SharedBlock<T> {
+        SharedBlock::new(self.0)
+    }
+
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> Deref for WritableBlock<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for WritableBlock<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for WritableBlock<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("WritableBlock").field(&self.0).finish()
+    }
+}
+
+// Compile-time check: blocks of thread-safe data can cross threads.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SharedBlock<Vec<u8>>>();
+    assert_send_sync::<WritableBlock<Vec<u8>>>();
+};
