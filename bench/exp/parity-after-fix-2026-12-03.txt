@@ -1,0 +1,151 @@
+# codegen throughput_monitor: vpgather in the read kernel = 0 (must be 0)
+# codegen flow_throughput: vpgather in the read kernel = 0 (must be 0)
+# parity  2026-12-03T15:26Z  fc7eea1+dirty  Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz
+# load: 2.62 2.22 1.75; ROUNDS=5; quiet guard on
+
+## reads: 4 KiB x 1 (v0.2, flow threads, flow tokio)
+consumers=1  block=4096   depth=1024  src=   6.21 Mblk/s  unique=  25.44 GB/s  aggregate=  25.44 GB/s  ceiling=25.9 eff=98%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=4.4%
+consumers=1  block=4096   depth=1024  src=   6.08 Mblk/s  unique=  24.92 GB/s  aggregate=  24.92 GB/s  ceiling=28.9 eff=86%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=25 wakes=0  spread=7.2%
+consumers=1  block=4096   depth=1024  src=   6.07 Mblk/s  unique=  24.86 GB/s  aggregate=  24.86 GB/s  ceiling=28.0 eff=89%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=3 wakes=2  spread=3.1%
+
+## reads: 4 KiB x 4 (v0.2, flow threads, flow tokio)
+consumers=4  block=4096   depth=1024  src=   5.74 Mblk/s  unique=  23.52 GB/s  aggregate=  94.06 GB/s  ceiling=29.0 eff=81%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=12.6%
+consumers=4  block=4096   depth=1024  src=   5.75 Mblk/s  unique=  23.57 GB/s  aggregate=  94.27 GB/s  ceiling=29.9 eff=79%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=23 wakes=0  spread=3.8%
+consumers=4  block=4096   depth=1024  src=   5.49 Mblk/s  unique=  22.48 GB/s  aggregate=  89.92 GB/s  ceiling=28.0 eff=80%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=5 wakes=15  spread=3.1%
+
+## reads: 4 KiB x 2 (v0.2, flow threads, flow tokio)
+consumers=2  block=4096   depth=1024  src=   5.86 Mblk/s  unique=  24.00 GB/s  aggregate=  48.01 GB/s  ceiling=28.2 eff=85%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=3.4%
+consumers=2  block=4096   depth=1024  src=   5.82 Mblk/s  unique=  23.82 GB/s  aggregate=  47.64 GB/s  ceiling=29.1 eff=82%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=6 wakes=1  spread=4.9%
+consumers=2  block=4096   depth=1024  src=   5.73 Mblk/s  unique=  23.45 GB/s  aggregate=  46.90 GB/s  ceiling=29.7 eff=79%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=22 wakes=0  spread=6.0%
+
+## reads: 4 KiB x 8 (v0.2, flow threads, flow tokio)
+consumers=8  block=4096   depth=1024  src=   4.85 Mblk/s  unique=  19.86 GB/s  aggregate= 158.92 GB/s  ceiling=27.4 eff=73%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=12.7%
+consumers=8  block=4096   depth=1024  src=   4.33 Mblk/s  unique=  17.73 GB/s  aggregate= 141.85 GB/s  ceiling=28.8 eff=61%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=26 wakes=13  spread=19.5%
+consumers=8  block=4096   depth=1024  src=   4.24 Mblk/s  unique=  17.36 GB/s  aggregate= 138.85 GB/s  ceiling=27.9 eff=62%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=34 wakes=465  spread=12.0%
+
+## reads: 64 KiB x 1 (v0.2, flow threads, flow tokio)
+consumers=1  block=65536  depth=1024  src=   0.43 Mblk/s  unique=  28.39 GB/s  aggregate=  28.39 GB/s  ceiling=30.2 eff=94%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=7.3%
+consumers=1  block=65536  depth=1024  src=   0.43 Mblk/s  unique=  28.37 GB/s  aggregate=  28.37 GB/s  ceiling=28.8 eff=98%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=275 wakes=0  spread=5.6%
+consumers=1  block=65536  depth=1024  src=   0.43 Mblk/s  unique=  28.43 GB/s  aggregate=  28.43 GB/s  ceiling=28.4 eff=100% flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=274 wakes=0  spread=4.2%
+
+## reads: 64 KiB x 4 (v0.2, flow threads, flow tokio)
+consumers=4  block=65536  depth=1024  src=   0.39 Mblk/s  unique=  25.37 GB/s  aggregate= 101.48 GB/s  ceiling=28.9 eff=88%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=11.6%
+consumers=4  block=65536  depth=1024  src=   0.39 Mblk/s  unique=  25.70 GB/s  aggregate= 102.81 GB/s  ceiling=28.4 eff=91%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=300 wakes=0  spread=2.6%
+consumers=4  block=65536  depth=1024  src=   0.39 Mblk/s  unique=  25.75 GB/s  aggregate= 103.01 GB/s  ceiling=29.3 eff=88%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=298 wakes=0  spread=1.2%
+
+## reads: 64 KiB x 2 (v0.2, flow threads, flow tokio)
+consumers=2  block=65536  depth=1024  src=   0.40 Mblk/s  unique=  26.51 GB/s  aggregate=  53.02 GB/s  ceiling=29.6 eff=90%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=2.3%
+consumers=2  block=65536  depth=1024  src=   0.40 Mblk/s  unique=  26.17 GB/s  aggregate=  52.35 GB/s  ceiling=29.5 eff=89%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=294 wakes=0  spread=5.8%
+consumers=2  block=65536  depth=1024  src=   0.40 Mblk/s  unique=  26.24 GB/s  aggregate=  52.47 GB/s  ceiling=27.9 eff=94%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=293 wakes=0  spread=5.8%
+
+## reads: 64 KiB x 8 (v0.2, flow threads, flow tokio)
+consumers=8  block=65536  depth=1024  src=   0.30 Mblk/s  unique=  19.90 GB/s  aggregate= 159.21 GB/s  ceiling=26.4 eff=75%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=26.7%
+consumers=8  block=65536  depth=1024  src=   0.33 Mblk/s  unique=  21.75 GB/s  aggregate= 174.01 GB/s  ceiling=29.1 eff=75%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=355 wakes=3  spread=33.0%
+consumers=8  block=65536  depth=1024  src=   0.32 Mblk/s  unique=  21.06 GB/s  aggregate= 168.51 GB/s  ceiling=27.4 eff=77%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=367 wakes=0  spread=21.9%
+
+## reads: 16 KiB x 1 (v0.2, flow threads, flow tokio)
+consumers=1  block=16384  depth=1024  src=   1.73 Mblk/s  unique=  28.31 GB/s  aggregate=  28.31 GB/s  ceiling=29.5 eff=96%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=3.3%
+consumers=1  block=16384  depth=1024  src=   1.69 Mblk/s  unique=  27.63 GB/s  aggregate=  27.63 GB/s  ceiling=29.7 eff=93%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=904 wakes=0  spread=5.2%
+consumers=1  block=16384  depth=1024  src=   1.69 Mblk/s  unique=  27.70 GB/s  aggregate=  27.70 GB/s  ceiling=28.9 eff=96%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=895 wakes=0  spread=1.8%
+
+## reads: 16 KiB x 4 (v0.2, flow threads, flow tokio)
+consumers=4  block=16384  depth=1024  src=   1.48 Mblk/s  unique=  24.32 GB/s  aggregate=  97.27 GB/s  ceiling=28.8 eff=84%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=6.7%
+consumers=4  block=16384  depth=1024  src=   1.52 Mblk/s  unique=  24.97 GB/s  aggregate=  99.89 GB/s  ceiling=29.0 eff=86%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=883 wakes=0  spread=3.4%
+consumers=4  block=16384  depth=1024  src=   1.52 Mblk/s  unique=  24.85 GB/s  aggregate=  99.40 GB/s  ceiling=29.6 eff=84%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=873 wakes=0  spread=4.4%
+
+## reads: 16 KiB x 2 (v0.2, flow threads, flow tokio)
+consumers=2  block=16384  depth=1024  src=   1.62 Mblk/s  unique=  26.51 GB/s  aggregate=  53.01 GB/s  ceiling=29.1 eff=91%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=13.7%
+consumers=2  block=16384  depth=1024  src=   1.63 Mblk/s  unique=  26.65 GB/s  aggregate=  53.30 GB/s  ceiling=28.9 eff=92%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=878 wakes=0  spread=6.1%
+consumers=2  block=16384  depth=1024  src=   1.59 Mblk/s  unique=  26.02 GB/s  aggregate=  52.04 GB/s  ceiling=30.1 eff=86%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=878 wakes=0  spread=3.7%
+
+## reads: 16 KiB x 8 (v0.2, flow threads, flow tokio)
+consumers=8  block=16384  depth=1024  src=   1.23 Mblk/s  unique=  20.15 GB/s  aggregate= 161.18 GB/s  ceiling=27.9 eff=72%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=14.6%
+consumers=8  block=16384  depth=1024  src=   1.22 Mblk/s  unique=  19.97 GB/s  aggregate= 159.76 GB/s  ceiling=26.1 eff=77%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=906 wakes=4  spread=12.6%
+consumers=8  block=16384  depth=1024  src=   1.25 Mblk/s  unique=  20.40 GB/s  aggregate= 163.24 GB/s  ceiling=28.1 eff=73%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=893 wakes=13  spread=14.0%
+
+## reads: 8 KiB x 1 (v0.2, flow threads, flow tokio)
+consumers=1  block=8192   depth=1024  src=   3.14 Mblk/s  unique=  25.68 GB/s  aggregate=  25.68 GB/s  ceiling=28.1 eff=91%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=2.4%
+consumers=1  block=8192   depth=1024  src=   3.05 Mblk/s  unique=  25.02 GB/s  aggregate=  25.02 GB/s  ceiling=28.0 eff=89%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=61 wakes=0  spread=3.2%
+consumers=1  block=8192   depth=1024  src=   3.07 Mblk/s  unique=  25.18 GB/s  aggregate=  25.18 GB/s  ceiling=26.7 eff=94%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=18 wakes=0  spread=2.8%
+
+## reads: 8 KiB x 4 (v0.2, flow threads, flow tokio)
+consumers=4  block=8192   depth=1024  src=   2.82 Mblk/s  unique=  23.07 GB/s  aggregate=  92.29 GB/s  ceiling=26.7 eff=86%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=3.2%
+consumers=4  block=8192   depth=1024  src=   2.84 Mblk/s  unique=  23.24 GB/s  aggregate=  92.96 GB/s  ceiling=27.6 eff=84%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=65 wakes=0  spread=2.9%
+consumers=4  block=8192   depth=1024  src=   2.84 Mblk/s  unique=  23.28 GB/s  aggregate=  93.12 GB/s  ceiling=27.7 eff=84%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=41 wakes=0  spread=4.2%
+
+## reads: 8 KiB x 2 (v0.2, flow threads, flow tokio)
+consumers=2  block=8192   depth=1024  src=   2.95 Mblk/s  unique=  24.20 GB/s  aggregate=  48.40 GB/s  ceiling=27.9 eff=87%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=1.2%
+consumers=2  block=8192   depth=1024  src=   2.93 Mblk/s  unique=  23.98 GB/s  aggregate=  47.96 GB/s  ceiling=26.8 eff=89%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=63 wakes=0  spread=2.5%
+consumers=2  block=8192   depth=1024  src=   2.89 Mblk/s  unique=  23.64 GB/s  aggregate=  47.28 GB/s  ceiling=27.8 eff=85%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=22 wakes=0  spread=5.3%
+
+## reads: 8 KiB x 8 (v0.2, flow threads, flow tokio)
+consumers=8  block=8192   depth=1024  src=   2.34 Mblk/s  unique=  19.17 GB/s  aggregate= 153.35 GB/s  ceiling=27.2 eff=70%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=6.5%
+consumers=8  block=8192   depth=1024  src=   2.23 Mblk/s  unique=  18.30 GB/s  aggregate= 146.39 GB/s  ceiling=26.2 eff=70%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=220 wakes=17  spread=13.4%
+consumers=8  block=8192   depth=1024  src=   2.23 Mblk/s  unique=  18.27 GB/s  aggregate= 146.16 GB/s  ceiling=26.5 eff=69%  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=184 wakes=3  spread=12.8%
+
+## owned delivery and byte mark: 4 KiB x 1 (v0.2, flow, flow --no-owned, flow --hwm 4MiB)
+consumers=1  block=4096   depth=1024  src=   6.20 Mblk/s  unique=  25.39 GB/s  aggregate=  25.39 GB/s  ceiling=28.9 eff=88%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=1.7%
+consumers=1  block=4096   depth=1024  src=   6.00 Mblk/s  unique=  24.56 GB/s  aggregate=  24.56 GB/s  ceiling=28.6 eff=86%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=7 wakes=0  spread=5.2%
+consumers=1  block=4096   depth=1024  src=   6.23 Mblk/s  unique=  25.51 GB/s  aggregate=  25.51 GB/s  ceiling=29.8 eff=86%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=false waits=6 wakes=0  spread=4.4%
+consumers=1  block=4096   depth=1024  src=   6.13 Mblk/s  unique=  25.12 GB/s  aggregate=  25.12 GB/s  ceiling=29.1 eff=86%  flow exec=threads hwm=4194304b block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=0  spread=4.7%
+
+## byte mark: 64 KiB x 4 (v0.2, flow --depth 1024, flow --hwm 4MiB)
+consumers=4  block=65536  depth=1024  src=   0.40 Mblk/s  unique=  25.93 GB/s  aggregate= 103.72 GB/s  ceiling=27.7 eff=94%  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=0.6%
+consumers=4  block=65536  depth=1024  src=   0.39 Mblk/s  unique=  25.35 GB/s  aggregate= 101.40 GB/s  ceiling=30.0 eff=85%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=303 wakes=0  spread=2.7%
+consumers=4  block=65536  depth=64    src=   0.39 Mblk/s  unique=  25.57 GB/s  aggregate= 102.27 GB/s  ceiling=30.2 eff=85%  flow exec=threads hwm=4194304b block { batch: 64, timeout: 1ms } source=pool owned=true waits=8147 wakes=0  spread=4.4%
+
+## transport: 4 KiB x 1, --noread (v0.2, flow threads, flow tokio)
+consumers=1  block=4096   depth=1024  src=  17.73 Mblk/s  unique=  72.62 GB/s  aggregate=  72.62 GB/s  ceiling=n/a eff=n/a  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=7.8%
+consumers=1  block=4096   depth=1024  src=  36.34 Mblk/s  unique= 148.84 GB/s  aggregate= 148.84 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=8 wakes=8  spread=32.1%
+consumers=1  block=4096   depth=1024  src=  19.97 Mblk/s  unique=  81.79 GB/s  aggregate=  81.79 GB/s  ceiling=n/a eff=n/a  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=54 wakes=84874  spread=8.1%
+
+## transport: 4 KiB x 4, --noread (v0.2, flow threads, flow tokio)
+consumers=4  block=4096   depth=1024  src=  11.04 Mblk/s  unique=  45.21 GB/s  aggregate= 180.84 GB/s  ceiling=n/a eff=n/a  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=20.8%
+consumers=4  block=4096   depth=1024  src=  21.98 Mblk/s  unique=  90.05 GB/s  aggregate= 360.19 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=7 wakes=42  spread=11.3%
+consumers=4  block=4096   depth=1024  src=  13.61 Mblk/s  unique=  55.74 GB/s  aggregate= 222.94 GB/s  ceiling=n/a eff=n/a  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=351 wakes=1454254  spread=14.4%
+
+## transport: 4 KiB x 8, --noread (v0.2, flow threads, flow tokio)
+consumers=8  block=4096   depth=1024  src=  10.92 Mblk/s  unique=  44.74 GB/s  aggregate= 357.93 GB/s  ceiling=n/a eff=n/a  broadcast Block { batch: 64, timeout: 1ms } source=pool  spread=29.7%
+consumers=8  block=4096   depth=1024  src=  20.74 Mblk/s  unique=  84.95 GB/s  aggregate= 679.63 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=21  spread=10.5%
+consumers=8  block=4096   depth=1024  src=  11.68 Mblk/s  unique=  47.84 GB/s  aggregate= 382.74 GB/s  ceiling=n/a eff=n/a  flow exec=tokio hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=1215 wakes=1961911  spread=13.0%
+
+## writing source: 4 KiB x 4 (v0.2 alloc, flow alloc, v0.2 recycle, flow recycle)
+consumers=4  block=4096   depth=1024  src=   4.20 Mblk/s  unique=  17.22 GB/s  aggregate=  68.89 GB/s  ceiling=39.5 eff=44%  broadcast Block { batch: 64, timeout: 1ms } source=alloc  spread=32.3%
+consumers=4  block=4096   depth=1024  src=   5.04 Mblk/s  unique=  20.65 GB/s  aggregate=  82.60 GB/s  ceiling=39.7 eff=52%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=alloc owned=true waits=0 wakes=40  spread=6.4%
+consumers=4  block=4096   depth=1024  src=   5.08 Mblk/s  unique=  20.82 GB/s  aggregate=  83.30 GB/s  ceiling=53.9 eff=39%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=340  spread=2.4%
+consumers=4  block=4096   depth=1024  src=   4.75 Mblk/s  unique=  19.48 GB/s  aggregate=  77.90 GB/s  ceiling=52.7 eff=37%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=recycle allocations=499 owned=true waits=0 wakes=0  spread=10.8%
+
+## writing source: 8 KiB x 4 (v0.2 alloc, flow alloc, v0.2 recycle, flow recycle)
+consumers=4  block=8192   depth=1024  src=   2.34 Mblk/s  unique=  19.20 GB/s  aggregate=  76.78 GB/s  ceiling=36.2 eff=53%  broadcast Block { batch: 64, timeout: 1ms } source=alloc  spread=7.7%
+consumers=4  block=8192   depth=1024  src=   2.38 Mblk/s  unique=  19.53 GB/s  aggregate=  78.11 GB/s  ceiling=35.8 eff=55%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=alloc owned=true waits=0 wakes=11  spread=7.2%
+consumers=4  block=8192   depth=1024  src=   2.83 Mblk/s  unique=  23.19 GB/s  aggregate=  92.75 GB/s  ceiling=44.2 eff=52%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=256  spread=19.8%
+consumers=4  block=8192   depth=1024  src=   2.94 Mblk/s  unique=  24.06 GB/s  aggregate=  96.25 GB/s  ceiling=45.0 eff=53%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=recycle allocations=272 owned=true waits=0 wakes=7  spread=19.4%
+
+## writing source: 64 KiB x 4 (v0.2 alloc, flow alloc, v0.2 recycle, flow recycle)
+consumers=4  block=65536  depth=1024  src=   0.44 Mblk/s  unique=  28.80 GB/s  aggregate= 115.18 GB/s  ceiling=42.7 eff=67%  broadcast Block { batch: 64, timeout: 1ms } source=alloc  spread=8.7%
+consumers=4  block=65536  depth=1024  src=   0.44 Mblk/s  unique=  29.09 GB/s  aggregate= 116.35 GB/s  ceiling=41.6 eff=70%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=alloc owned=true waits=0 wakes=5  spread=5.8%
+consumers=4  block=65536  depth=1024  src=   0.45 Mblk/s  unique=  29.53 GB/s  aggregate= 118.11 GB/s  ceiling=43.6 eff=68%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=94  spread=4.1%
+consumers=4  block=65536  depth=1024  src=   0.45 Mblk/s  unique=  29.81 GB/s  aggregate= 119.26 GB/s  ceiling=46.1 eff=65%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=recycle allocations=96 owned=true waits=0 wakes=6  spread=3.7%
+
+## writing source: 4 KiB x 8 (v0.2 alloc, flow alloc, v0.2 recycle, flow recycle)
+consumers=8  block=4096   depth=1024  src=   3.07 Mblk/s  unique=  12.57 GB/s  aggregate= 100.55 GB/s  ceiling=38.6 eff=33%  broadcast Block { batch: 64, timeout: 1ms } source=alloc  spread=9.5%
+consumers=8  block=4096   depth=1024  src=   2.96 Mblk/s  unique=  12.14 GB/s  aggregate=  97.14 GB/s  ceiling=40.2 eff=30%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=alloc owned=true waits=0 wakes=29  spread=16.6%
+consumers=8  block=4096   depth=1024  src=   3.24 Mblk/s  unique=  13.26 GB/s  aggregate= 106.11 GB/s  ceiling=53.5 eff=25%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=384  spread=32.1%
+consumers=8  block=4096   depth=1024  src=   3.08 Mblk/s  unique=  12.64 GB/s  aggregate= 101.08 GB/s  ceiling=53.1 eff=24%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=recycle allocations=307 owned=true waits=0 wakes=6  spread=13.9%
+
+## chain: S=1 (v0.2, flow --batch 1, flow --batch 64; metric = ns/block/stage)
+stages=1 metric=15.8 ns/block/stage  spread=1.3%
+stages=1 metric=13.5 ns/block/stage batch=1 flow  spread=16.3%
+stages=1 metric=12.8 ns/block/stage batch=64 flow  spread=16.4%
+
+## chain: S=8 (v0.2, flow --batch 1, flow --batch 64; metric = ns/block/stage)
+stages=8 metric=12.1 ns/block/stage  spread=2.5%
+stages=8 metric=5.2 ns/block/stage batch=1 flow  spread=42.3%
+stages=8 metric=5.5 ns/block/stage batch=64 flow  spread=27.3%
+
+## chain: S=32 (v0.2, flow --batch 1, flow --batch 64; metric = ns/block/stage)
+stages=32 metric=12.0 ns/block/stage  spread=0.8%
+stages=32 metric=5.6 ns/block/stage batch=1 flow  spread=14.3%
+stages=32 metric=5.7 ns/block/stage batch=64 flow  spread=5.3%
+
+# done: 0 group(s) failed

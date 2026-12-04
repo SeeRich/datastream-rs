@@ -1,0 +1,475 @@
+//! Graph-level tests for the publication, wakeup and lock-holding rules of the hot paths:
+//! unfenced publishes (bounded delivery for trickle producers on both executors), owned runs
+//! (every block dropped exactly once) and the inlet's held segment lock.
+
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::{
+    ByteLen, Emitter, FlowError, Graph, Input, Processor, Queue, Reason, Runtime, Threads,
+    WaitStrategy,
+};
+
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(secs))
+        .expect("did not finish in time (lost wakeup or hang)")
+}
+
+/// Records when each block arrived.
+struct Stamp(Arc<Mutex<Vec<(u64, Instant)>>>);
+impl Processor for Stamp {
+    type In = u64;
+    type Out = ();
+    fn process(&mut self, input: Input<'_, u64>, _: &mut Emitter<'_, ()>) {
+        self.0.lock().unwrap().push((*input, Instant::now()));
+    }
+}
+
+/// Pushes single blocks with long pauses in between (so the consumer has parked each time and
+/// no later push can rescue a missed wakeup), and returns how long each took to arrive.
+fn trickle(
+    rt: &Runtime,
+    cfg: Queue,
+    pushes: u64,
+    pause: Duration,
+    give_up: Duration,
+) -> Vec<Duration> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut g = Graph::new();
+    let inlet = g.inlet::<u64>();
+    let q = g.queue(inlet, cfg);
+    let s = g.add(Stamp(Arc::clone(&seen)));
+    g.subscribe(q, s);
+    let mut running = g.start(rt).unwrap();
+    let mut tx = running.inlet(inlet);
+    let mut latency = Vec::new();
+    for i in 0..pushes {
+        thread::sleep(pause);
+        let sent = Instant::now();
+        tx.push(i).unwrap();
+        let arrived = loop {
+            if let Some(&(v, at)) = seen.lock().unwrap().last() {
+                if v == i {
+                    break at;
+                }
+            }
+            assert!(
+                sent.elapsed() < give_up,
+                "block {i} not delivered within {give_up:?} of an isolated push"
+            );
+            thread::sleep(Duration::from_micros(100));
+        };
+        latency.push(arrived.saturating_duration_since(sent));
+    }
+    tx.close().unwrap();
+    running.wait().unwrap();
+    latency
+}
+
+/// A thread consumer with a wake batch above 1 parks on a partial batch; an isolated push
+/// (published without a fence) reaches it at the latest at its park timeout.
+#[test]
+fn trickle_push_reaches_a_parked_thread_consumer_within_its_park_timeout() {
+    let timeout = Duration::from_millis(2);
+    let rt = Runtime::new().with(
+        Runtime::DEFAULT,
+        Threads::new(WaitStrategy::Block { batch: 64, timeout }),
+    );
+    let latency = within(30, move || {
+        trickle(
+            &rt,
+            Queue::blocks(64).wake_batch(64),
+            6,
+            Duration::from_millis(20),
+            Duration::from_secs(2),
+        )
+    });
+    // The timeout plus scheduling slack; a missed wakeup without the timeout backstop would
+    // wait for the next push (20 ms later) and fail the give-up check on the last block.
+    let worst = latency.iter().max().unwrap();
+    assert!(*worst < Duration::from_millis(250), "{latency:?}");
+}
+
+/// The same with a wake batch of 1 and no usable timeout: the subscriber is eager, every publish
+/// is fenced, and each isolated push wakes it at once.
+#[test]
+fn trickle_push_wakes_an_eager_thread_consumer_without_a_timeout() {
+    let rt = Runtime::new().with(
+        Runtime::DEFAULT,
+        Threads::new(WaitStrategy::Block {
+            batch: 1,
+            timeout: Duration::from_secs(60),
+        }),
+    );
+    let latency = within(30, move || {
+        trickle(
+            &rt,
+            Queue::blocks(64).wake_batch(1),
+            6,
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+        )
+    });
+    assert!(
+        latency.iter().all(|d| *d < Duration::from_secs(1)),
+        "{latency:?}"
+    );
+}
+
+/// On Tokio (no park timeout) subscriptions are eager by default: each isolated push wakes the
+/// task promptly. A missed wakeup would leave the block waiting forever.
+#[cfg(feature = "tokio")]
+#[test]
+fn trickle_push_wakes_a_tokio_consumer_promptly() {
+    use super::Tokio;
+    let latency = within(30, move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let runtime = Runtime::new().with(Runtime::DEFAULT, Tokio::new(rt.handle().clone()));
+        let latency = trickle(
+            &runtime,
+            Queue::blocks(64).wake_batch(64),
+            6,
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+        );
+        drop(runtime);
+        rt.shutdown_timeout(Duration::from_secs(1));
+        latency
+    });
+    assert!(
+        latency.iter().all(|d| *d < Duration::from_secs(1)),
+        "{latency:?}"
+    );
+}
+
+/// A Tokio task parks without a timeout, so with `Tokio::wake_batch(n > 1)` the push that fills
+/// its batch must still wake it (its subscription is kept eager): bursts of exactly one batch,
+/// pushed after the consumer has parked and never flushed, each arrive, through a sync pipe and
+/// through an async head. Before, the filling push skipped its fence and could miss a task
+/// that was parking just then, which slept until the next push (the loom model
+/// `no_timeout_subscriber_is_woken_by_the_publish_that_fills_its_batch` has the exact
+/// interleaving, which real scheduling rarely hits; this checks the contract end to end).
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_task_with_a_wake_batch_is_woken_by_the_push_that_fills_it() {
+    use super::{AsyncEmitter, AsyncProcessor, Tokio};
+
+    struct Relay;
+    impl AsyncProcessor for Relay {
+        type In = u64;
+        type Out = u64;
+        async fn process(
+            &mut self,
+            input: Input<'_, u64>,
+            out: &mut AsyncEmitter<u64>,
+        ) -> Result<(), Reason> {
+            out.forward(input);
+            Ok(())
+        }
+    }
+
+    const BATCH: u64 = 4;
+    within(60, move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let runtime = Runtime::new().with(
+            Runtime::DEFAULT,
+            Tokio::new(rt.handle().clone()).wake_batch(BATCH as usize),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let relayed = Arc::new(Mutex::new(Vec::new()));
+        let mut g = Graph::new();
+        let inlet = g.inlet::<u64>();
+        let q = g.queue(inlet, Queue::blocks(64).wake_batch(64));
+        let s = g.add(Stamp(Arc::clone(&seen)));
+        g.subscribe(q, s);
+        let relay = g.add_async(Relay);
+        g.subscribe(q, relay);
+        let tail = g.add(Stamp(Arc::clone(&relayed)));
+        g.connect(relay, tail);
+        let mut running = g.start(&runtime).unwrap();
+        let mut tx = running.inlet(inlet);
+        let mut sent = 0;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(2)); // both tasks park on an empty queue
+            for _ in 0..BATCH {
+                tx.push(sent).unwrap();
+                sent += 1;
+            }
+            let give_up = Instant::now() + Duration::from_secs(10);
+            for log in [&seen, &relayed] {
+                while log.lock().unwrap().len() < sent as usize {
+                    assert!(
+                        Instant::now() < give_up,
+                        "a full batch of {BATCH} was not delivered without a flush (sent {sent})"
+                    );
+                    thread::sleep(Duration::from_micros(100));
+                }
+            }
+        }
+        tx.close().unwrap();
+        running.wait().unwrap();
+        drop(runtime);
+        rt.shutdown_timeout(Duration::from_secs(1));
+        for log in [&seen, &relayed] {
+            let got: Vec<u64> = log.lock().unwrap().iter().map(|&(v, _)| v).collect();
+            assert_eq!(got, (0..sent).collect::<Vec<_>>());
+        }
+    });
+}
+
+/// Counts drops: every block must be dropped exactly once, whether its consumer took it out of
+/// the queue (owned delivery, dropped downstream) or read it in place (dropped by the queue's
+/// producer when it reclaims or overwrites the slot).
+struct Counted(u64, Arc<AtomicUsize>);
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.1.fetch_add(1, Relaxed);
+    }
+}
+impl ByteLen for Counted {
+    fn byte_len(&self) -> usize {
+        8
+    }
+}
+
+struct Check {
+    next: u64,
+    owned: usize,
+}
+impl Processor for Check {
+    type In = Counted;
+    type Out = ();
+    fn process(&mut self, input: Input<'_, Counted>, _: &mut Emitter<'_, ()>) {
+        assert_eq!(input.0, self.next, "blocks arrive in order");
+        self.next += 1;
+        // By value and unique only under owned delivery (a borrowed input clones the handle).
+        if input.into_shared().try_into_writable().is_ok() {
+            self.owned += 1;
+        }
+    }
+}
+
+/// One subscriber takes every block (owned runs; the producer skips those slots and writes over
+/// them without dropping), then a second one shares the queue for a while and leaves, which ends
+/// and restarts the owned run. Every block is dropped exactly once and nothing leaks.
+#[test]
+fn every_block_is_dropped_once_across_owned_runs() {
+    const N: u64 = 50_000;
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut g = Graph::new();
+    let inlet = g.inlet::<Counted>();
+    let q = g.queue(inlet, Queue::blocks(8).wake_batch(1));
+    let check = g.add(Check { next: 0, owned: 0 });
+    g.subscribe(q, check);
+    let side = g.outlet(q);
+    let mut running = g.start(&Runtime::new()).unwrap();
+    let mut tx = running.inlet(inlet);
+    let mut rx = running.outlet(side);
+    let reader = thread::spawn(move || {
+        for i in 0..1_000 {
+            assert_eq!(rx.recv().unwrap().0, i);
+        }
+        rx.cancel(Reason::msg("seen enough"));
+    });
+    let d = Arc::clone(&drops);
+    within(60, move || {
+        for i in 0..N {
+            tx.push(Counted(i, Arc::clone(&d))).unwrap();
+        }
+        tx.close().unwrap();
+    });
+    reader.join().unwrap();
+    let mut report = running.wait().unwrap_or_else(|e| panic!("{e}"));
+    let check = report.take(check).unwrap();
+    assert_eq!(check.next, N);
+    assert!(
+        check.owned > 0,
+        "the remaining subscriber took blocks once alone"
+    );
+    drop(report);
+    assert_eq!(drops.load(Relaxed), N as usize);
+}
+
+// ---- the inlet's held segment lock
+
+struct Sum(u64);
+impl Processor for Sum {
+    type In = u64;
+    type Out = ();
+    fn process(&mut self, input: Input<'_, u64>, _: &mut Emitter<'_, ()>) {
+        self.0 += *input;
+    }
+}
+
+/// The inlet keeps its segment's lock between pushes. `desired_size(&self)` (also from another
+/// thread), moving the inlet to another thread (which then releases a lock taken elsewhere),
+/// `flush` and `close` must all work with the lock held.
+#[test]
+fn inlet_keeps_its_lock_across_threads_and_lets_go_on_demand() {
+    let mut g = Graph::new();
+    let inlet = g.inlet::<u64>();
+    let sum = g.add(Sum(0));
+    g.connect(inlet, sum);
+    let q = g.queue(inlet, Queue::blocks(4));
+    let out = g.outlet(q);
+    let mut running = g.start(&Runtime::new()).unwrap();
+    let mut tx = running.inlet(inlet);
+    let mut rx = running.outlet(out);
+    let total = within(30, move || {
+        tx.push(1).unwrap(); // takes and keeps the lock
+        assert_eq!(tx.desired_size(), 3);
+        let tx = Arc::new(Mutex::new(tx));
+        {
+            let tx = Arc::clone(&tx);
+            thread::spawn(move || {
+                let mut tx = tx.lock().unwrap();
+                tx.push(2).unwrap(); // re-takes the lock on this thread
+                assert_eq!(tx.desired_size(), 2);
+                tx.push(3).unwrap();
+            })
+            .join()
+            .unwrap();
+        }
+        let mut tx = Arc::try_unwrap(tx).ok().unwrap().into_inner().unwrap();
+        tx.flush(); // lets go of the lock
+        let mut got = 0;
+        for _ in 0..3 {
+            got += *rx.recv().unwrap();
+        }
+        tx.push(4).unwrap();
+        // Moved to a third thread while holding the lock taken here.
+        thread::spawn(move || tx.close().unwrap()).join().unwrap();
+        got += *rx.recv().unwrap();
+        assert!(matches!(rx.recv(), Err(FlowError::Closed)));
+        got
+    });
+    assert_eq!(total, 10);
+    let mut report = running.wait().unwrap();
+    assert_eq!(report.take(sum).unwrap().0, 10);
+}
+
+struct PanicAt(u64);
+impl Processor for PanicAt {
+    type In = u64;
+    type Out = u64;
+    fn process(&mut self, input: Input<'_, u64>, out: &mut Emitter<'_, u64>) {
+        assert!(*input != self.0, "boom at {}", self.0);
+        out.forward(input);
+    }
+}
+
+/// A fused stage after the inlet panics while the inlet holds the segment lock: the push fails,
+/// later pushes, `desired_size` and the drop do not deadlock on the lock, and the graph reports
+/// the panic.
+#[test]
+fn panic_after_the_inlet_releases_its_held_lock() {
+    let mut g = Graph::new();
+    let inlet = g.inlet::<u64>();
+    let p = g.add(PanicAt(3));
+    g.connect(inlet, p);
+    let q = g.queue(p, Queue::blocks(4));
+    let out = g.outlet(q);
+    let mut running = g.start(&Runtime::new()).unwrap();
+    let mut tx = running.inlet(inlet);
+    let mut rx = running.outlet(out);
+    within(30, move || {
+        for i in 0..3 {
+            tx.push(i).unwrap();
+        }
+        let err = tx.push(3).unwrap_err();
+        assert!(
+            matches!(err.reason, FlowError::Panicked { .. }),
+            "{:?}",
+            err.reason
+        );
+        assert!(tx.push(4).is_err());
+        assert!(tx.desired_size() > isize::MIN);
+        drop(tx);
+        // The panic aborts the stream: what was queued may be dropped, and the end is an abort.
+        let mut got = Vec::new();
+        let end = loop {
+            match rx.recv() {
+                Ok(b) => got.push(*b),
+                Err(e) => break e,
+            }
+        };
+        assert!(got.iter().copied().eq(0..got.len() as u64), "{got:?}");
+        assert!(matches!(end, FlowError::Aborted(_)), "{end:?}");
+    });
+    assert!(matches!(running.wait(), Err(FlowError::Panicked { .. })));
+}
+
+// ---- editors
+
+/// Editors of one segment queue on its `editors` mutex before they count themselves in the
+/// flags word's 8-bit `LOCKREQ` field, so the field never counts more than the editor holding
+/// the segment (AC-9: hundreds of waiting editors overflowed it into the head-op and held
+/// bits). Checked inside each edit with a plain assertion, so it holds in release builds too.
+#[test]
+fn concurrent_editors_of_one_segment_count_once_in_its_flags_word() {
+    use super::segment::{LOCKREQ, LOCKREQ_MASK};
+    const EDITORS: usize = 8;
+    let mut g = Graph::new();
+    let inlet = g.inlet::<u64>();
+    let sum = g.add(Sum(0));
+    g.connect(inlet, sum);
+    let mut running = g.start(&Runtime::new()).unwrap();
+    let h = running.handle();
+    let ctl = h.segment_ctl(&sum);
+    let mut tx = running.inlet(inlet);
+    tx.push(1).unwrap();
+    let counted = within(60, move || {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let editors: Vec<_> = (0..EDITORS)
+            .map(|_| {
+                let (h, ctl, asked) = (h.clone(), Arc::clone(&ctl), Arc::clone(&asked));
+                thread::spawn(move || {
+                    asked.fetch_add(1, Relaxed);
+                    h.with_processor(&sum, |_| {
+                        let count = |f: usize| (f & LOCKREQ_MASK) / LOCKREQ;
+                        // Hold the segment until every editor has asked for it, and a little
+                        // longer: without the mutex, the waiting ones would have counted
+                        // themselves in the field before blocking on the lock.
+                        let mut most = count(ctl.flags());
+                        let t0 = Instant::now();
+                        while asked.load(Relaxed) < EDITORS
+                            || t0.elapsed() < Duration::from_millis(100)
+                        {
+                            most = most.max(count(ctl.flags()));
+                            if most == EDITORS {
+                                break;
+                            }
+                            thread::yield_now();
+                        }
+                        most
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        editors
+            .into_iter()
+            .map(|e| e.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        counted, [1; EDITORS],
+        "editors counted in LOCKREQ during an edit"
+    );
+    tx.push(2).unwrap();
+    tx.close().unwrap();
+    let mut report = running.wait().unwrap();
+    assert_eq!(report.take(sum).unwrap().0, 3);
+}

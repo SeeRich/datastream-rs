@@ -53,11 +53,11 @@ enum InputRepr<'a, T> {
 }
 
 impl<'a, T> Input<'a, T> {
-    fn owned(block: SharedBlock<T>) -> Self {
+    pub(crate) fn owned(block: SharedBlock<T>) -> Self {
         Self(InputRepr::Owned(block))
     }
 
-    fn borrowed(block: &'a SharedBlock<T>) -> Self {
+    pub(crate) fn borrowed(block: &'a SharedBlock<T>) -> Self {
         Self(InputRepr::Borrowed(block))
     }
 
@@ -96,6 +96,14 @@ impl<T> Deref for Input<'_, T> {
 /// Sends a [`Processor`]'s output to every connected downstream stage.
 pub struct Emitter<'a, T> {
     outputs: &'a mut [Box<dyn Downstream<T>>],
+}
+
+impl<'a, T> Emitter<'a, T> {
+    /// For the `flow` module, which drives v0.2 processors from its own stage tree.
+    #[cfg_attr(not(feature = "flow"), allow(dead_code))]
+    pub(crate) fn new(outputs: &'a mut [Box<dyn Downstream<T>>]) -> Self {
+        Self { outputs }
+    }
 }
 
 impl<T> Emitter<'_, T> {
@@ -145,13 +153,17 @@ mod sealed {
     pub trait Downstream<T>: Send {
         fn push(&mut self, input: Input<'_, T>);
         fn finish(&mut self);
+        /// Out-of-band control used only by the `flow` module's stage tree (publishing queue
+        /// writers, draining stashes, runtime edits). v0.2 stages never receive it.
+        fn control(&mut self, _op: &mut dyn std::any::Any) {}
     }
 
     pub trait Sealed<T> {
         fn add_output(&self, output: Box<dyn Downstream<T>>);
     }
 }
-use sealed::{Downstream, Sealed};
+pub(crate) use sealed::Downstream;
+use sealed::Sealed;
 
 /// Anything that produces `T` blocks and can feed downstream stages:
 /// a [`DataStream`] or a [`ThreadedBuffer`].

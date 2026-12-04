@@ -37,6 +37,11 @@
 
 pub mod datablock;
 pub mod datastream;
+/// Flowgraphs (feature `flow`): typed DAGs of fused synchronous segments joined by
+/// waker-capable queues, with sync and async processors, backpressure and pluggable
+/// executors. See the module docs.
+#[cfg(feature = "flow")]
+pub mod flow;
 mod ring;
 pub mod utilities;
 

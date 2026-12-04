@@ -1,0 +1,56 @@
+# 2026-12-03T10:03Z  fc7eea1  Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz
+
+## Roofline
+DRAM (disjoint)    threads=1    27.90 GB/s
+DRAM (disjoint)    threads=2    39.99 GB/s
+DRAM (disjoint)    threads=4    45.30 GB/s
+DRAM (disjoint)    threads=8    43.65 GB/s
+DRAM (disjoint)    threads=16   42.23 GB/s
+L3 (shared 2 MiB)  threads=1    64.30 GB/s
+L3 (shared 2 MiB)  threads=2   135.02 GB/s
+L3 (shared 2 MiB)  threads=4   221.47 GB/s
+L3 (shared 2 MiB)  threads=8   361.14 GB/s
+L3 (shared 2 MiB)  threads=16  415.76 GB/s
+
+## Broadcast, real reads (unique = distinct bytes/s; eff = unique / single-core ceiling)
+consumers=1  block=4096   depth=1024  src=   6.25 Mblk/s  unique=  25.59 GB/s  aggregate=  25.59 GB/s  ceiling=27.7 eff=92%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=2  block=4096   depth=1024  src=   5.87 Mblk/s  unique=  24.06 GB/s  aggregate=  48.12 GB/s  ceiling=26.5 eff=91%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=4  block=4096   depth=1024  src=   5.65 Mblk/s  unique=  23.15 GB/s  aggregate=  92.59 GB/s  ceiling=27.5 eff=84%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=8  block=4096   depth=1024  src=   4.46 Mblk/s  unique=  18.26 GB/s  aggregate= 146.07 GB/s  ceiling=29.0 eff=63%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=1  block=8192   depth=1024  src=   3.06 Mblk/s  unique=  25.09 GB/s  aggregate=  25.09 GB/s  ceiling=26.4 eff=95%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=2  block=8192   depth=1024  src=   2.82 Mblk/s  unique=  23.13 GB/s  aggregate=  46.27 GB/s  ceiling=28.4 eff=82%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=4  block=8192   depth=1024  src=   2.82 Mblk/s  unique=  23.06 GB/s  aggregate=  92.26 GB/s  ceiling=27.8 eff=83%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=8  block=8192   depth=1024  src=   2.56 Mblk/s  unique=  20.98 GB/s  aggregate= 167.86 GB/s  ceiling=26.2 eff=80%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=1  block=16384  depth=1024  src=   1.71 Mblk/s  unique=  27.99 GB/s  aggregate=  27.99 GB/s  ceiling=29.9 eff=94%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=2  block=16384  depth=1024  src=   1.59 Mblk/s  unique=  26.03 GB/s  aggregate=  52.07 GB/s  ceiling=28.4 eff=92%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=4  block=16384  depth=1024  src=   1.46 Mblk/s  unique=  23.90 GB/s  aggregate=  95.61 GB/s  ceiling=28.4 eff=84%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=8  block=16384  depth=1024  src=   1.29 Mblk/s  unique=  21.18 GB/s  aggregate= 169.47 GB/s  ceiling=28.7 eff=74%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=1  block=65536  depth=1024  src=   0.42 Mblk/s  unique=  27.56 GB/s  aggregate=  27.56 GB/s  ceiling=28.8 eff=96%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=2  block=65536  depth=1024  src=   0.40 Mblk/s  unique=  26.38 GB/s  aggregate=  52.76 GB/s  ceiling=27.9 eff=95%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=4  block=65536  depth=1024  src=   0.39 Mblk/s  unique=  25.46 GB/s  aggregate= 101.85 GB/s  ceiling=28.3 eff=90%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=8  block=65536  depth=1024  src=   0.33 Mblk/s  unique=  21.82 GB/s  aggregate= 174.57 GB/s  ceiling=26.4 eff=83%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+
+## Realistic source: the producer writes every block (eff = unique / producer alone)
+consumers=4  block=4096   depth=1024  src=   4.17 Mblk/s  unique=  17.09 GB/s  aggregate=  68.36 GB/s  ceiling=40.6 eff=42%  broadcast Block { batch: 64, timeout: 1ms } source=alloc
+consumers=4  block=4096   depth=1024  src=   5.10 Mblk/s  unique=  20.89 GB/s  aggregate=  83.57 GB/s  ceiling=53.9 eff=39%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=384
+consumers=4  block=8192   depth=1024  src=   2.27 Mblk/s  unique=  18.56 GB/s  aggregate=  74.22 GB/s  ceiling=36.8 eff=50%  broadcast Block { batch: 64, timeout: 1ms } source=alloc
+consumers=4  block=8192   depth=1024  src=   2.83 Mblk/s  unique=  23.19 GB/s  aggregate=  92.74 GB/s  ceiling=43.5 eff=53%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=302
+consumers=4  block=65536  depth=1024  src=   0.45 Mblk/s  unique=  29.41 GB/s  aggregate= 117.65 GB/s  ceiling=40.7 eff=72%  broadcast Block { batch: 64, timeout: 1ms } source=alloc
+consumers=4  block=65536  depth=1024  src=   0.45 Mblk/s  unique=  29.37 GB/s  aggregate= 117.47 GB/s  ceiling=43.5 eff=68%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=112
+consumers=8  block=4096   depth=1024  src=   2.86 Mblk/s  unique=  11.70 GB/s  aggregate=  93.57 GB/s  ceiling=40.1 eff=29%  broadcast Block { batch: 64, timeout: 1ms } source=alloc
+consumers=8  block=4096   depth=1024  src=   3.54 Mblk/s  unique=  14.51 GB/s  aggregate= 116.12 GB/s  ceiling=53.4 eff=27%  broadcast Block { batch: 64, timeout: 1ms } source=recycle allocations=696
+
+## Transport overhead, no reads (src = blocks/s the pipeline can move)
+consumers=1  block=4096   depth=1024  src=  18.18 Mblk/s  unique=  74.45 GB/s  aggregate=  74.45 GB/s  ceiling=n/a eff=n/a  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=4  block=4096   depth=1024  src=  13.19 Mblk/s  unique=  54.03 GB/s  aggregate= 216.10 GB/s  ceiling=n/a eff=n/a  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=8  block=4096   depth=1024  src=  10.74 Mblk/s  unique=  44.00 GB/s  aggregate= 352.03 GB/s  ceiling=n/a eff=n/a  broadcast Block { batch: 64, timeout: 1ms } source=pool
+
+## Wait strategies, 4 KiB blocks, 4 consumers
+consumers=4  block=4096   depth=1024  src=   5.35 Mblk/s  unique=  21.92 GB/s  aggregate=  87.70 GB/s  ceiling=27.8 eff=79%  broadcast Sleep(1ms) source=pool
+consumers=4  block=4096   depth=1024  src=   5.36 Mblk/s  unique=  21.97 GB/s  aggregate=  87.87 GB/s  ceiling=28.5 eff=77%  broadcast Block { batch: 64, timeout: 1ms } source=pool
+consumers=4  block=4096   depth=1024  src=   5.33 Mblk/s  unique=  21.82 GB/s  aggregate=  87.26 GB/s  ceiling=28.9 eff=76%  broadcast Yield source=pool
+consumers=4  block=4096   depth=1024  src=   5.47 Mblk/s  unique=  22.39 GB/s  aggregate=  89.57 GB/s  ceiling=29.7 eff=75%  broadcast Spin source=pool
+
+## Synchronous chain overhead
+stages=1    15.9 ns/block/stage
+stages=8    12.5 ns/block/stage

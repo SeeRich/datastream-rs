@@ -9,8 +9,20 @@ edition = "2021"
 crossbeam-utils = "0.8"
 log = "0.4.21"
 parking_lot = "0.12"
+# Used by the `flow` module (src/flow/). atomic-waker is tiny and executor-agnostic.
+atomic-waker = { version = "1", optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt"] }
+futures-core = { version = "0.3", optional = true }
+futures-sink = { version = "0.3", optional = true }
 
 [features]
+# The flowgraph module (src/flow/): fused segments over waker-capable queues, runtime edits,
+# pluggable executors and devices. See docs/ARCHITECTURE_EXPERIMENTS.md.
+flow = ["dep:atomic-waker"]
+# A Tokio executor for flow pipes.
+tokio = ["flow", "dep:tokio"]
+# futures::Sink / futures::Stream impls for flow inlets and outlets.
+futures = ["flow", "dep:futures-core", "dep:futures-sink"]
 # Enables parking_lot's deadlock detector. It adds a thread-local lookup and a linear search to
 # every lock and unlock (~37% of per-stage overhead when measured), so use it for debugging only.
 deadlock_detection = ["parking_lot/deadlock_detection"]
@@ -21,6 +33,50 @@ clap = { version = "4.5.3", features = ["derive"] }
 mimalloc = { version = "0.1", default-features = false }
 ctrlc = "3.4.4"
 env_logger = "0.11.3"
+# Used by the architecture experiments under experiments/ (see docs/ARCHITECTURE_EXPERIMENTS.md).
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+atomic-waker = "1"
+crossbeam-channel = "0.5"
+
+
+# Architecture experiments (docs/ARCHITECTURE_EXPERIMENTS.md). Each is a self-contained binary.
+[[example]]
+name = "e1_edges"
+path = "experiments/e1_edges.rs"
+
+[[example]]
+name = "e2_exec_models"
+path = "experiments/e2_exec_models.rs"
+
+[[example]]
+name = "e3_async_calls"
+path = "experiments/e3_async_calls.rs"
+
+[[example]]
+name = "e4_runtime_edits"
+path = "experiments/e4_runtime_edits.rs"
+
+[[example]]
+name = "e5_backpressure"
+path = "experiments/e5_backpressure.rs"
+
+[[example]]
+name = "e6_device_backend"
+path = "experiments/e6_device_backend.rs"
+
+# Flowgraph benchmarks (src/flow/).
+[[example]]
+name = "flow_throughput"
+required-features = ["tokio"]
+
+[[example]]
+name = "flow_chain"
+required-features = ["flow"]
+
+[[example]]
+name = "flow_pool_source"
+required-features = ["flow"]
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
@@ -35,3 +91,13 @@ debug = true
 # strip = "debuginfo"
 # codegen-units = 1
 # lto = "fat"
+
+[[example]]
+name = "flow_edit_stress"
+required-features = ["flow"]
+
+# The combined example: all four requirements in one graph (examples/flow_demo/).
+[[example]]
+name = "flow_demo"
+path = "examples/flow_demo/main.rs"
+required-features = ["tokio"]
