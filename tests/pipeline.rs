@@ -264,7 +264,8 @@ fn fan_out_copies_for_writers_and_leaves_readers_untouched() {
 
 #[test]
 fn broadcast_delivers_every_block_to_every_subscriber() {
-    const N: u64 = 20_000;
+    // Miri: interpreted pushes are ~10^4x slower; 1000 blocks still wrap the 16-slot ring 62 times.
+    const N: u64 = if cfg!(miri) { 1_000 } else { 20_000 };
     let strategies = [
         WaitStrategy::Spin,
         WaitStrategy::Yield,

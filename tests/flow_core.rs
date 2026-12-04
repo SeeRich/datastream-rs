@@ -14,13 +14,17 @@ use datastream_rs::flow::{
 
 // ===================================================================================== helpers
 
+/// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
+/// there; the harness's own time limit still catches a real hang.
+const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
+
 /// Runs `f` on a helper thread so a hang fails the test instead of stalling the suite.
 fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(secs))
+    rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK))
         .expect("did not finish in time")
 }
 
@@ -349,14 +353,21 @@ fn backpressure_bounds_memory_with_a_slow_consumer() {
     let expand = g.add(ExpandCounted(FAN, Arc::clone(&live)));
     g.connect(inlet, expand);
     let q = g.queue(expand, Queue::blocks(HWM).wake_batch(1));
-    let slow = g.add(SlowCounted(Duration::from_micros(200), 0));
+    // Miri: interpreted pushes are slow; 200 us is shorter than the producer's spin/yield
+    // backoff there, so it never parks. 100 ms is not, and 50 inputs keep the run short.
+    let (delay, inputs) = if cfg!(miri) {
+        (100_000, 50)
+    } else {
+        (200, 200)
+    };
+    let slow = g.add(SlowCounted(Duration::from_micros(delay), 0));
     g.subscribe(q, slow);
     let mut running = g.start(&Runtime::new()).unwrap();
     let mut tx = running.inlet(inlet);
     let live2 = Arc::clone(&live);
     let max_live = within(30, move || {
         let mut max_live = 0;
-        for i in 0..200 {
+        for i in 0..inputs {
             tx.push(i).unwrap();
             max_live = max_live.max(live2.load(Relaxed));
         }
@@ -1080,18 +1091,21 @@ fn async_head_send_waits_for_room_in_its_tail_queue() {
     let triple = g.add_async(AsyncTriple);
     g.subscribe(q, triple);
     let q2 = g.queue(triple, Queue::blocks(2).wake_batch(1));
-    let sink = g.add(Collect::slow(Duration::from_micros(20)));
+    // Miri: interpreted sends are slow; 20 us is shorter than the head's spin/yield backoff
+    // there, so it never parks. 100 ms is not, and 30 inputs keep the run short.
+    let (delay, n) = if cfg!(miri) { (100_000, 30) } else { (20, 300) };
+    let sink = g.add(Collect::slow(Duration::from_micros(delay)));
     g.subscribe(q2, sink);
     let mut running = g.start(&Runtime::new()).unwrap();
     let mut tx = running.inlet(inlet);
     within(20, move || {
-        tx.push_batch(0..300).unwrap();
+        tx.push_batch(0..n).unwrap();
         tx.close().unwrap();
     });
     let mut report = wait(running).unwrap();
     assert_eq!(
         report.take(sink).unwrap().seen,
-        (0..900).collect::<Vec<_>>()
+        (0..3 * n).collect::<Vec<_>>()
     );
     let stats = report.queue(q2).unwrap();
     assert!(stats.peak_blocks <= 2, "{stats:?}");

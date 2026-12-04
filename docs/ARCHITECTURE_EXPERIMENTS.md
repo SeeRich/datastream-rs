@@ -70,6 +70,11 @@ All numbers come from one machine: an Intel i9-9900K (8 cores, 16 threads, 16 Mi
 - **The real `BlockPool`** is 28% slower than recycling at 4 KiB × 1, which confirms D10.
 - **`flow_demo`** passes every R1–R4 check in both drive modes, in 1.65 s at its default size.
 - **Review.** Three adversarial review rounds of phases B2/B3, with repro tests, confirmed 50 defects: 28, 20 and 2 distinct ones (§3.3). 49 were fixed with regression tests. The remaining one, and three pre-existing issues found in round 3 (two stop races, and `Drop`s that wait for the graph to end), are documented in §11. The third round came after the final run and left the per-block machine code unchanged, so these numbers stand (§9.4).
+- **Miri** found no undefined behaviour or data race in crate code, and no leak except the intended one: a device stage leaks its in-flight blocks when the device's `quiesce` panics (§11, Devices), so the two tests of that path run with `-Zmiri-ignore-leaks` (§3.3, item 9). Its one report of undefined behaviour was in a dependency, `parking_lot_core`'s futex call, which the runs patched locally.
+  - Stacked Borrows: all 243 tests ran. 235 pass; the 8 that re-run their binary as a child process are ignored, and their 8 children pass when run directly.
+  - Schedules: the 71 lib and pool tests pass under 8 seeds each.
+  - Tree Borrows: all 243 tests ran. 235 pass, the slowest in 78 minutes; the same 8 are ignored, and their 8 children pass.
+  - Miri found two test races, both fixed in the tests: a wake-batch test that assumed where a task parks, and a stats check whose single read of a `Relaxed` counter weak memory let lag. It also found one robustness issue, waiter lists that grow with wakers that fail `will_wake` (§11).
 
 ---
 
@@ -151,6 +156,28 @@ The work ran as a sequence of multi-agent phases. Agents worked in parallel with
    - **Review, round 2,** of that fix pass by three fresh lenses: protocols and unsafe code, liveness, and hot path and docs. They found 20 more defects, all confirmed (2 critical with one root cause, 1 major, 17 minor). The critical one: a `stop(Drain)` racing an inlet's close or abort lost the stashed block and hung the consumers. The major one: a wake-up handshake that loom passed only because the loom build has a fence that production builds lack. 19 were fixed, with regression tests checked to fail on the unfixed tree. One minor item, a theoretical lost wakeup with custom lazy executors, is documented in §11.
    - **Review, round 3,** of the round-2 changes, after the final benchmarks, by two lenses: protocols and unsafe code, and liveness and the API contract. Both found the same 2 major defects. A drain stop deadlocked when a discarded block's `Drop` stopped the graph. An inlet abort racing a drain stop was reported as a success. Both were fixed with regression tests, and so was the shared-pool gap in `PoolTooSmall`. An independent check found no new defect (§9.4).
    - **Hot path.** Every fix pass compared the per-block machine code (`QueueTx::push`, `Node::push`, the inlet push, the subscription head, the lossy tee) against the previous tree with `nm`/`objdump`. No pass added a per-block atomic, lock, allocation or branch to library code; the instruction streams differ at most in field offsets. Codegen-unit partitioning can still move a benchmark's own processor in or out of line (§9.4).
+9. **Miri,** after the flow module was committed (nightly 2026-11-08). Each test ran in its own Miri process. Each test failure of the first Stacked Borrows run, and the wake-batch stall, was diagnosed by one agent and the diagnosis checked by another. `r2`'s Tree Borrows failure was diagnosed directly, and a later review checked that diagnosis. Timeouts and disk-quota failures were rerun with a longer limit. Two final reviews checked this section against the run logs.
+   - **Passes.**
+     - Stacked Borrows: every test, and the 8 children (below).
+     - Schedules: the lib and pool tests under 8 seeds each (`-Zmiri-many-seeds=1..9`).
+     - Tree Borrows: every test, and the 8 children.
+     - These passes first ran on a copy from before the wake-batch and `r2` fixes. The lib tests, which compile the lib's test-only hooks, then ran again on the final tree in all three passes. The fixed `r2` test ran again under Stacked Borrows on the final tree, and under Tree Borrows on the copy just before it, which has the same integration-test code. For every other integration test, the earlier copy compiles the same code as the final tree, apart from panic line numbers. The later changes are test-only lib code and comments, which integration tests do not compile, and `r2`'s own body, which the other tests do not run.
+   - **Changes needed to run under Miri.**
+     - `membarrier::available()` returns false under `cfg(miri)`, because Miri cannot make the syscall. Miri therefore checks the portable path, where both sides fence.
+     - `parking_lot_core` 0.9.12 passes the futex word to its variadic `syscall(SYS_futex, ...)` as `&AtomicI32` in `futex_wait`, and as `*const AtomicI32` in `UnparkHandle::unpark`. Miri requires `*mut u32` and reports the mismatch as undefined behaviour ("incorrect c-variadic argument type"). The Miri runs used a local copy patched to pass `*mut u32` (Appendix A). The crate's `Cargo.toml` is unchanged.
+     - Tests shrink and their timeouts grow under `cfg(miri)` (`MIRI_SLACK`, `MIRI_SHRINK`). Interpreted code runs roughly 10³–10⁴ times slower than native, and Miri's clock jumps ahead whenever every thread is idle, so fixed sleeps no longer order threads.
+     - The 8 tests that re-run their own binary as a child process are `#[cfg_attr(miri, ignore)]`, because Miri cannot spawn processes. Their children, which are `#[ignore]`d themselves, were run directly with `--ignored`, the child's environment variable set through `-Zmiri-env-set`. The two children of the `quiesce`-panic path also take `-Zmiri-ignore-leaks`, because the stage leaks its in-flight blocks there on purpose (§11, Devices).
+     - `r4_device_on_three_executors` joins its test executor's thread under Miri. Otherwise Miri reports the thread still running when the test ends.
+   - **Findings.** None was undefined behaviour or a lost wakeup in the crate's own code.
+     - `tokio_task_with_a_wake_batch_is_woken_by_the_push_that_fills_it` stalled under some seeds: it was the 1 failure of the 71 tests in the seed pass, and in isolation it failed 16 of 32 seeds. Its 2 ms "both tasks have parked" sleep does not hold under Miri's clock. A task parked inside a burst and then waited for its own batch, as the batch rule implies (now documented, §11).
+       - The test now waits until both consumers are parked at the burst's start, through a test-only hook, and then checks that both count as eager.
+       - Two new loom models check the hook. One checks that a subscriber it reports parked at p is woken by the batch from p. The other checks that it never passes an earlier park's marker off as the current one.
+       - The eager check and the stale-marker model were mutation-tested. An async head that ignores `Tokio::spawn`'s no-timeout mark fails the test in 20 of 20 native release runs; an earlier draft's eager check, made once before the first burst, caught it in only 2 of 40. Loading the marker before the flag fails the stale-marker model.
+       - The fixed test passes all 32 seeds.
+     - `r2_device_window_is_never_exceeded` read a device stage's peak counter once. The stage records it in a `Relaxed` counter just after each submit, and Miri's weak-memory emulation showed the read lagging. The test now waits for the counter to catch up.
+     - `poll_alloc_registers_once_and_is_woken_by_a_free` failed because Miri does not merge the vtables of a std `Waker` and its clone, so `will_wake` returns false between them. std documents that false negative as allowed. The test now polls with a clone under Miri. The library weakness it exposes, waiter lists that grow with such wakers, is in §11.
+     - The rest were timing assumptions and unscaled timeouts, fixed as listed above.
+   - **Non-test builds.** Apart from the `cfg(miri)` check in `membarrier::available()` and doc comments (`Tokio`'s rustdoc, the `queue` module docs), every change is in tests or behind `#[cfg(test)]`. The inlet and segment hooks are `#[cfg(all(test, not(loom)))]`. The queue's `parked_at` marker and `Writer::test_parked_at` are plain `#[cfg(test)]`, because the loom models use them. So native non-test machine code is unchanged; only panic line numbers shift.
 
 ---
 
@@ -907,7 +934,7 @@ One engineer bisected the gaps with interleaved A/B runs, saving a binary snapsh
 
 **What the pass changed in semantics.** These are documented in `src/flow/queue.rs`, `io.rs` and `exec.rs`.
 - **Eager and lazy subscribers.**
-  - A subscriber that parks without a timeout is *eager*: every publish runs the fenced check and wakes it. Tokio tasks, async heads and outlets are eager.
+  - A subscriber that parks without a timeout is *eager*: every publish runs the fenced check, and wakes it once its batch, counted from where it parked, is waiting. Tokio tasks, async heads and outlets are eager.
   - A thread pipe is *lazy*. It keeps a wake batch of 64 and v0.2's 1 ms park timeout. If it is parking at the moment of the publish that fills its batch, it may miss that publish. It is then woken by the next publish, a flush or seal, or the timeout.
   - Measured in tests (values not recorded; the tests assert only upper bounds), an isolated push reached a parked lazy consumer in 0.58–0.76 ms (with a 2 ms timeout). It reached an eager thread consumer in 38–44 µs and a Tokio consumer in 55–76 µs; both figures include the test's 100 µs poll interval.
   - So E1's "park with no timeout" (§7, item 9) holds only for eager subscribers. An idle thread pipe costs what an idle v0.2 stage does (E1 H6: 0.0256 cores, against 0.0002).
@@ -1368,9 +1395,21 @@ At its default size (2 × 200,000 × 16 KiB) the demo passes every check in both
   - With its window full, a device stage notices an abort of its input queue only at the next completion. `GraphHandle::stop` reaches it at once.
   - If `quiesce` panics or never completes, the stage leaks the in-flight blocks and their pool capacity rather than return memory the device might still write.
 - **Pools.** A recycled `Buf` holds its previous holder's bytes, because pools do not zero blocks on reuse.
+- **Waiter lists deduplicate only by `Waker::will_wake`.** `BlockPool`'s allocation waiters and a graph's completion waiters (`WaitGraph`, `EditFuture`) add a task's waker unless it `will_wake`s one already listed. Some wakers fail `will_wake` against the previous waker of the same task: an executor or combinator that makes a fresh waker on every poll (the `Future` contract allows it), and, under Miri, a std `Wake` waker polled as `Waker::from` made it, which fails `will_wake` against its own clones (the pool's own `alloc_blocking` polls that way). Such a task adds one entry per pending poll, and each entry is woken.
+  - A starved allocator's entries accumulate until the next free.
+  - A graph waiter's entries accumulate for the graph's whole life, and keep their tasks alive until it ends.
+  - No wakeup is lost. Natively, Tokio and `futures` wakers, and std `Wake` wakers made once per task, are not affected.
+  - Fix, not built: give each waiter a key and update its entry in place, as `register_interrupt` already does. That bounds the lists by the number of live waiters. It would also let a dropped allocation future remove its entry, instead of leaving it for the next free to wake.
 - **Lazy custom executors.** `take_handback`'s eager credit is taken under the async head's lock. In theory a custom executor with lazy async heads (wake batch above 1, timed park) and a no-timeout subscriber can lose one wakeup after a handback. The built-in executors cannot.
 - **Missing API.** `AsyncEmitter<Buf>::alloc` (a processor can own a pool instead) and `Sink<SharedBlock<T>>` for inlets (`Inlet::send_shared` covers it).
-- **Verification limits.** Loom covers the queue, pool, bias, departure and handoff protocols (27 models: 22 in `queue.rs`, 2 of them for the bias, and 5 in `pool.rs`; the loom command also runs v0.2's 4 ring models, 31 in all). The pipe-side lock handover through `parking_lot` and the full handback chain are covered only by stress tests and ASan. The `membarrier` fallback, a SeqCst fence per push, is correct by construction but its cost was not measured, because this machine has `membarrier`.
+- **Verification limits.** Loom covers the queue, pool, bias, departure and handoff protocols (29 models: 24 in `queue.rs`, 2 of them for the bias and 2 for the test-only park hook, and 5 in `pool.rs`; the loom command also runs v0.2's 4 ring models, 33 in all). The pipe-side lock handover through `parking_lot` and the full handback chain are covered only by stress tests and ASan. The `membarrier` fallback, a SeqCst fence per push, is correct by construction but its cost was not measured, because this machine has `membarrier`.
+  - Miri (§3.3, item 9) checks the unsafe code and the atomics on every path the tests reach, under both aliasing models and, for the lib and pool tests, 8 schedule seeds. Its gaps:
+    - It runs the portable fence path, so the `membarrier` path is checked by neither Miri nor loom.
+    - Many tests run smaller under Miri (`flow_requirements` with 10× fewer blocks).
+    - Separately, Miri's scheduling often lets consumers keep up, so some slow paths are not reached at the sizes Miri runs. The full-size variants were not measured under Miri. The producer never waited in `every_subscriber_sees_every_item_in_order_with_parking_on_both_sides` (`producer_waits` was 0 in all three configurations, default seed). The pool never ran dry in `smallest_pool_never_starves_async` with 2 subscribers (`PoolStats::waits` was 0 under two seeds).
+    - Miri threads are not listed in `/proc`, so the child of `l5_repeated_dropped_stop_drains_share_one_helper` checks "at most one helper thread" only natively. Under Miri it checks only that no helper outlives the test.
+    - Seeds sample schedules; they do not enumerate them as loom does.
+    - Miri warns about integer-to-pointer casts under both aliasing models (under Tree Borrows it adds that it does not support them). They come from two places: `parking_lot_core`'s word lock, a dependency, and the test `s3_tracked_pool_blocks_through_queue_tap_and_device`, whose simulated DMA thread rebuilds a block's slice from its address. Accesses through such pointers get wildcard provenance, so Miri may miss aliasing bugs on them.
 - **Benchmark sensitivity.** The fused-chain timing moved 25% with the heap position of one block, with byte-identical hot code. Partitioning into codegen units can also move a benchmark's processor in or out of line. Compare variants interleaved, and check several argument spellings before blaming the library.
 
 
@@ -1383,6 +1422,7 @@ At its default size (2 × 200,000 × 16 KiB) the demo passes every check in both
   - An idle thread pipe costs v0.2's timed-park overhead (E1 H6: 0.0256 cores).
   - Tokio tasks, async heads and outlets are eager and have neither cost.
 - **Custom executors** that park without a timeout must make their pipes eager before they can receive data: `Pipe::set_wake_batch(1)`, or `Pipe::set_no_timeout` (public since review round 1) to keep a larger batch. Otherwise a missed wake-batch boundary can leave a pipe asleep.
+- **A wake batch counts from where the subscriber parked** (`wake_at` = cursor + batch), not from the producer's bursts. With `Tokio::wake_batch(n > 1)` (or a custom no-timeout executor with a batch above 1) behind an inlet that does not flush, a task still running when a burst begins reads part of it, parks inside it and waits for its own batch: up to n − 1 blocks wait until further pushes fill its own batch, a flush or the close, even when every burst is exactly n blocks. That is the contract (now documented in `exec.rs` and `queue.rs`), not a lost wakeup (Miri found it as a stall of the graph test `tokio_task_with_a_wake_batch_is_woken_by_the_push_that_fills_it`, whose 2 ms "both tasks have parked" sleep is a few hundred basic blocks of virtual time there; the test now waits for both consumers to be parked at the burst's start, through the test-only `Inlet::test_parked_at`, and two loom models check that this is precondition enough). Aligning `wake_at` to multiples of the batch would make whole-batch bursts always wake such a task, at the cost of wakes with fewer than n blocks; not built.
 - **Transport** reaches about 2× v0.2 but not E1's batched-ring 37.7 Mblk/s at ×4 (22.5 in run B, 25.3 in the final run). The cause of the gap was not isolated.
 - **The 4 KiB recycling writing source** is at the noise level against v0.2 (−1.5% and −6.4% in runs B and A, −2.1% in the final run).
 - **The `deadlock_detection` feature** can keep a stale entry, because an inlet may release its held segment lock on another thread.
@@ -1413,7 +1453,7 @@ At its default size (2 × 200,000 × 16 KiB) the demo passes every check in both
 - one machine;
 - no hardware performance counters (`perf_event_paranoid=4`);
 - a simulated FPGA rather than real hardware;
-- Miri not run (not installed).
+- Miri from nightly 2026-11-08 (rustc 1.102.0-nightly), run with a locally patched `parking_lot_core` (Appendix A).
 
 ---
 
@@ -1460,6 +1500,28 @@ cargo run --release --features tokio --example flow_demo -- --async-drive
 ```
 
 The test suites (`cargo test --release --features flow,tokio,futures`) and the loom models (`RUSTFLAGS="--cfg loom" cargo test --release --features flow --lib loom`) need no quiet machine.
+
+Miri (§3.3, item 9) needs a nightly toolchain with the `miri` component, and a copy of the repository whose `Cargo.toml` patches `parking_lot_core`. Make a local copy of `parking_lot_core` 0.9.12 and edit its two futex calls in `src/thread_parker/linux.rs`: pass `self.futex.as_ptr() as *mut u32` in `futex_wait` and `self.futex as *mut u32` in `UnparkHandle::unpark`. Then add to the repository copy's `Cargo.toml`:
+
+```toml
+[patch.crates-io]
+parking_lot_core = { path = "/path/to/patched/parking_lot_core" }
+```
+
+Run each test in its own process, several in parallel. Miri interprets one thread at a time, so a single `cargo miri test` takes roughly the sum of the tests' times. That sum (wall time per test, with about 9 Miri processes in parallel) was about 4.8 hours for the Stacked Borrows pass, whose slowest tests took about 13 minutes each.
+
+```bash
+F="--features flow,tokio,futures"
+# List the tests: cargo +nightly miri test $F -- --list
+cargo +nightly miri test $F --test flow_core -- --exact backpressure_bounds_memory_with_a_slow_consumer --test-threads=1
+MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly miri test $F --test flow_core -- --exact <test> --test-threads=1
+MIRIFLAGS="-Zmiri-many-seeds=1..9" cargo +nightly miri test $F --lib -- --exact <test> --test-threads=1
+# The children of the 8 tests ignored under Miri are themselves #[ignore]d: pass --ignored and set
+# the variable the parent would set. The two m1 children leak a device's in-flight blocks on purpose
+# (§11, Devices), so they add -Zmiri-ignore-leaks.
+MIRIFLAGS="-Zmiri-env-set=FLOW_TEST_C1_CHILD=1" cargo +nightly miri test $F --test flow_edits -- \
+  --exact review_fixes::round2::c1_child_abort --ignored --test-threads=1
+```
 
 ## Appendix B: File map
 

@@ -205,7 +205,10 @@ fn thread_name(name: &str) -> String {
 /// cannot tell, so behind an inlet a larger batch needs [`Inlet::flush`](super::Inlet::flush)
 /// after each burst, or blocks wait until the batch fills or the inlet closes). A task's
 /// subscription is eager with any batch (every publish to its queue checks for sleepers with
-/// a fence), so the push that fills a batch always wakes it.
+/// a fence), so the push that fills its batch always wakes it. The batch counts from where the
+/// task parked: a task still running when a burst begins reads part of it and parks inside
+/// it, so even bursts of exactly `wake_batch` blocks can leave up to `wake_batch - 1` waiting
+/// until further pushes fill its own batch, a flush or the close.
 #[cfg(feature = "tokio")]
 #[derive(Clone, Debug)]
 pub struct Tokio {

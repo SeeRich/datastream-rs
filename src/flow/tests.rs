@@ -12,12 +12,16 @@ use super::{
     WaitStrategy,
 };
 
+/// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
+/// there; the harness's own time limit still catches a real hang.
+const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
+
 fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(secs))
+    rx.recv_timeout(Duration::from_secs(secs * MIRI_SLACK))
         .expect("did not finish in time (lost wakeup or hang)")
 }
 
@@ -153,11 +157,22 @@ fn trickle_push_wakes_a_tokio_consumer_promptly() {
 
 /// A Tokio task parks without a timeout, so with `Tokio::wake_batch(n > 1)` the push that fills
 /// its batch must still wake it (its subscription is kept eager): bursts of exactly one batch,
-/// pushed after the consumer has parked and never flushed, each arrive, through a sync pipe and
-/// through an async head. Before, the filling push skipped its fence and could miss a task
-/// that was parking just then, which slept until the next push (the loom model
-/// `no_timeout_subscriber_is_woken_by_the_publish_that_fills_its_batch` has the exact
-/// interleaving, which real scheduling rarely hits; this checks the contract end to end).
+/// pushed once both consumers are parked and never flushed, each arrive, through a sync pipe
+/// and through an async head. Before, the filling push skipped its fence and could miss a task
+/// that was parking just then, which slept until the next push. The loom model
+/// `no_timeout_subscriber_is_woken_by_the_publish_that_fills_its_batch` has that exact
+/// interleaving and is what guards it: the wait below orders each park before the burst, so
+/// even an unfenced publish would see it here. This test checks that both subscriptions are
+/// eager while parked (`Tokio::spawn` makes them no-timeout), and that whole-batch bursts reach
+/// parked consumers end to end.
+///
+/// A task's batch counts from where it parks (cursor + batch), so each burst must start on
+/// parked consumers: one still running when a burst begins reads part of it, parks inside it
+/// and then, by design, waits for its own batch. A sleep does not guarantee that (under Miri,
+/// 2 ms of virtual time is a few hundred basic blocks of another thread), so the test waits
+/// until both are parked and committed (`Inlet::test_parked_at`; the loom model
+/// `no_timeout_subscriber_parked_at_p_is_woken_by_the_publish_of_p_plus_batch` checks that
+/// this is precondition enough).
 #[cfg(feature = "tokio")]
 #[test]
 fn tokio_task_with_a_wake_batch_is_woken_by_the_push_that_fills_it() {
@@ -202,7 +217,23 @@ fn tokio_task_with_a_wake_batch_is_woken_by_the_push_that_fills_it() {
         let mut tx = running.inlet(inlet);
         let mut sent = 0;
         for _ in 0..20 {
-            thread::sleep(Duration::from_millis(2)); // both tasks park on an empty queue
+            let parked_by = Instant::now() + Duration::from_secs(10);
+            while !tx.test_parked_at(sent) {
+                assert!(
+                    Instant::now() < parked_by,
+                    "the consumers did not park at {sent}"
+                );
+                thread::sleep(Duration::from_micros(100));
+            }
+            // Both parked, so both wait in their park-time mode: the sync pipe no-timeout since
+            // `Tokio::spawn`, the async head through `set_wait(BATCH, no_timeout)` with the mark
+            // `Tokio::spawn` gave it. Both must count eager: the wait above orders each park
+            // before the burst, so delivery alone would not show a lazy one.
+            assert_eq!(
+                tx.test_eager_subscribers(),
+                2,
+                "eager while parked at {sent}"
+            );
             for _ in 0..BATCH {
                 tx.push(sent).unwrap();
                 sent += 1;

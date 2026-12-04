@@ -18,13 +18,17 @@ use datastream_rs::WaitStrategy;
 
 // ===================================================================================== helpers
 
+/// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
+/// there; the harness's own time limit still catches a real hang.
+const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
+
 /// Runs `f` on a helper thread so a hang fails the test instead of stalling the suite.
 fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(secs))
+    rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK))
         .expect("did not finish in time")
 }
 
@@ -1345,7 +1349,8 @@ fn pooled_inlet_end_to_end_returns_every_credit() {
 /// A pooled inlet whose pool is exactly the minimum `start` accepts; the producer must never
 /// starve (it would hang the test).
 fn smallest_pool(subscribers: usize, async_alloc: bool) {
-    const N: u64 = 20_000;
+    // Miri: interpreted blocks are ~10^4x slower; a few hundred pool cycles still starve-test.
+    const N: u64 = if cfg!(miri) { 1_000 } else { 20_000 };
     let build = |blocks: usize| {
         let pool = BlockPool::new(blocks, 256);
         let mut g = Graph::new();
@@ -1674,7 +1679,7 @@ mod review_fixes {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let _ = tx.send(r);
         });
-        match rx.recv_timeout(Duration::from_secs(secs)) {
+        match rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK)) {
             Ok(Ok(v)) => Some(v),
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
             Err(_) => None,
@@ -1690,7 +1695,7 @@ mod review_fixes {
         let t0 = Instant::now();
         while !cond() {
             assert!(
-                t0.elapsed() < Duration::from_secs(20),
+                t0.elapsed() < Duration::from_secs(20 * crate::MIRI_SLACK),
                 "timed out waiting for {what}"
             );
             thread::yield_now();
@@ -2141,6 +2146,10 @@ mod review_fixes {
     /// Re-runs this test binary on the ignored test `test` of this module, alone in a process
     /// of its own with leak detection off, and fails with the tail of its output unless it
     /// passed.
+    ///
+    /// Miri cannot spawn processes; run a child directly there with
+    /// `MIRIFLAGS="-Zmiri-env-set=FLOW_TEST_M1_CHILD=1 -Zmiri-ignore-leaks"` and
+    /// `-- --exact review_fixes::<child> --ignored`.
     fn run_child(test: &str) {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -2164,11 +2173,19 @@ mod review_fixes {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a process; run the child test directly (see run_child)"
+    )]
     fn m1_device_blocks_kept_after_quiesce_panicked_on_stop() {
         run_child("m1_child_quiesce_panicked_on_stop");
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a process; run the child test directly (see run_child)"
+    )]
     fn m1_device_blocks_kept_after_poll_quiesce_pending_then_panic() {
         run_child("m1_child_poll_quiesce_pending_then_panic");
     }
@@ -2457,7 +2474,8 @@ mod review_fixes {
 
     #[test]
     fn s3_tracked_pool_blocks_through_queue_tap_and_device() {
-        const N: u64 = 5000;
+        // Miri: interpreted blocks are ~10^4x slower; 500 still cycles the 48-block pool ~10x.
+        const N: u64 = if cfg!(miri) { 500 } else { 5000 };
         let ledger = Ledger::default();
         let shared = Arc::new(StampShared {
             bad: AtomicUsize::new(0),

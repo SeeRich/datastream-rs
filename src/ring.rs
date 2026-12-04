@@ -486,6 +486,8 @@ mod tests {
 
     #[test]
     fn every_subscriber_sees_every_item_in_order() {
+        // Miri: interpreted pushes are ~10^4x slower; 2000 items still wrap the ring 125 times.
+        const N: u64 = if cfg!(miri) { 2_000 } else { 50_000 };
         for wait in strategies() {
             let (mut producer, subs) = ring::<u64>(16, 4, wait);
             let handles: Vec<_> = subs
@@ -504,11 +506,11 @@ mod tests {
                     })
                 })
                 .collect();
-            for i in 0..50_000 {
+            for i in 0..N {
                 producer.push(i).unwrap();
             }
             drop(producer);
-            let expected: Vec<u64> = (0..50_000).collect();
+            let expected: Vec<u64> = (0..N).collect();
             for h in handles {
                 assert_eq!(h.join().unwrap(), expected, "{wait:?}");
             }

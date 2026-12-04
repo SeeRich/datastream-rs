@@ -147,6 +147,34 @@ impl<T: Item> Inlet<T> {
         self.wait = wait;
     }
 
+    /// Tests only: every subscriber of the queues this inlet feeds directly is parked at
+    /// `pos`, committed to it (see `Writer::test_parked_at`), so a test can start a burst on
+    /// parked consumers instead of hoping a sleep was long enough. Panics if the inlet feeds
+    /// no queue directly, or has ended.
+    #[cfg(all(test, not(loom)))]
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))] // Its one user needs tokio.
+    pub(crate) fn test_parked_at(&mut self, pos: u64) -> bool {
+        self.test_queues(pos).0
+    }
+
+    /// Tests only: the eager subscribers of the queues this inlet feeds directly (see
+    /// `Writer::test_eager`). Panics like [`test_parked_at`](Self::test_parked_at).
+    #[cfg(all(test, not(loom)))]
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))] // Its one user needs tokio.
+    pub(crate) fn test_eager_subscribers(&mut self) -> usize {
+        self.test_queues(0).1
+    }
+
+    #[cfg(all(test, not(loom)))]
+    fn test_queues(&mut self, pos: u64) -> (bool, usize) {
+        self.own_blocking().expect("the inlet has ended");
+        // SAFETY: owned (see `own_blocking`).
+        let seg = unsafe { &mut *self.seg.data_ptr() };
+        let answer = seg.test_parked_at(pos as usize);
+        self.ctl.bias.exit();
+        answer.expect("the inlet feeds no queue directly")
+    }
+
     /// Pushes a new block. Waits (parks the thread) first if the previous push left blocks
     /// stashed at a full queue. Costs no lock, and no fence unless a consumer is parked or has
     /// a wake batch of 1 (see the costs table in the [module docs](super)). Blocking: inside a

@@ -39,19 +39,27 @@ use demo::{DemoConfig, KEY};
 
 // ===================================================================================== helpers
 
+/// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
+/// there; the harness's own time limit still catches a real hang.
+const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
+
+/// Miri: interpreted blocks cost milliseconds each, so the long streams shrink by this factor
+/// there (queue capacities stay the same, so producers still wrap the rings and wait).
+const MIRI_SHRINK: u64 = if cfg!(miri) { 10 } else { 1 };
+
 /// Runs `f` on a helper thread so a hang fails the test instead of stalling the suite.
 fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(secs))
+    rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK))
         .expect("did not finish in time")
 }
 
 /// Waits (yielding) until `cond` holds; the deadline is only a hang guard.
 fn wait_until(what: &str, cond: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(20 * MIRI_SLACK);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         thread::yield_now();
@@ -112,12 +120,15 @@ fn drain_xor(mut outlet: Outlet<Buf>) -> thread::JoinHandle<(u64, Vec<String>)> 
 /// The combined example at test size: 2 x 5000 blocks of 2 KiB, a zero-latency card, small
 /// queues (so the byte mark, the credits and the tap all come into play).
 fn small_demo(async_drive: bool) -> DemoConfig {
-    let mut cfg = DemoConfig::new(5_000, 2048);
+    // Miri: interpreted blocks are slow: a tenth of them, of an eighth of the size (queues, tap
+    // and pools keep their sizes in blocks; the edits still land mid-stream).
+    let bs = if cfg!(miri) { 256 } else { 2048 };
+    let mut cfg = DemoConfig::new(5_000 / MIRI_SHRINK, bs);
     cfg.async_drive = async_drive;
     cfg.net_gbps = 0.2; // 20 MB through a 0.2 GB/s link: SlowNet stays the slowest subscriber
-    cfg.q_bytes = 256 << 10; // 128 blocks
-    cfg.in_bytes = 64 << 10;
-    cfg.tap_bytes = 16 << 10; // 8 blocks
+    cfg.q_bytes = 128 * bs; // 128 blocks
+    cfg.in_bytes = 32 * bs;
+    cfg.tap_bytes = 8 * bs; // 8 blocks
     cfg.meter_work = Duration::from_micros(50);
     cfg.fpga.latency = Duration::ZERO;
     cfg.fpga.gbps = 0.0;
@@ -210,7 +221,7 @@ impl AsyncProcessor for Suspend {
 /// a sync processor, then +1 by an async one on Tokio. Returns each source's outputs and the
 /// async processor's counts.
 fn r1_run(async_drive: bool) -> (Vec<u64>, Vec<u64>, u64, u64) {
-    const N: u64 = 3000;
+    const N: u64 = 3000 / MIRI_SHRINK;
     let tokio = tokio_rt();
     let rt = Runtime::new().with("io", Tokio::new(tokio.handle().clone()));
     let mut g = Graph::new();
@@ -277,7 +288,7 @@ fn r1_run(async_drive: bool) -> (Vec<u64>, Vec<u64>, u64, u64) {
 #[test]
 fn r1_sync_and_async_processors_producers_and_drivers() {
     within(60, || {
-        const N: u64 = 3000;
+        const N: u64 = 3000 / MIRI_SHRINK;
         let expect_a: Vec<u64> = (0..N).map(|i| 3 * i + 1).collect();
         let expect_b: Vec<u64> = (0..N).map(|i| 3 * (1_000_000 + i) + 1).collect();
         let mut results = Vec::new();
@@ -521,6 +532,11 @@ fn r2_device_window_is_never_exceeded() {
         });
         // More input waits behind the window: the stage has more to submit, and must not.
         wait_until("input backs up", || pushed.load(SeqCst) >= window + 4);
+        // The stage records its peaks just after each submit, in Relaxed counters, so one
+        // snapshot may lag the card (Miri's weak-memory emulation shows it): let it catch up.
+        wait_until("the stage records the full window", || {
+            handle.device_stats(&dev).unwrap().max_jobs_in_flight as u64 >= window
+        });
         let stalled = handle.device_stats(&dev).unwrap();
         assert_eq!(stalled.max_jobs_in_flight as u64, window, "{stalled:?}");
         assert_eq!(fpga.stats().max_in_flight, window);
@@ -656,8 +672,8 @@ fn r3_invalid_graphs_are_refused_before_start() {
 #[test]
 fn r3_processors_inserted_and_removed_while_running() {
     within(60, || {
-        const N: u64 = 40_000;
-        const HELD: u64 = 4_000;
+        const N: u64 = 40_000 / MIRI_SHRINK;
+        const HELD: u64 = 4_000 / MIRI_SHRINK;
         let tokio = tokio_rt();
         let rt = Runtime::new().with("io", Tokio::new(tokio.handle().clone()));
         let io = rt.get("io").unwrap();
@@ -698,7 +714,7 @@ fn r3_processors_inserted_and_removed_while_running() {
         };
         let after = |n: u64| wait_until("the producer gets on", || pushed.load(SeqCst) >= n);
 
-        after(2_000);
+        after(2_000 / MIRI_SHRINK);
         let topo = h.describe();
         // G6: a processor of the wrong block type is refused, and nothing changes.
         let wrong = h
@@ -710,27 +726,27 @@ fn r3_processors_inserted_and_removed_while_running() {
         // On a fused edge inside the inlet's own segment (taken from the pushing thread's
         // lock bias): its switch_seq counts the inlet's pushes, which Stamp numbers.
         let m1 = h.insert(&e_sc, Mark::default()).wait().unwrap();
-        after(6_000);
+        after(6_000 / MIRI_SHRINK);
         // Producer side, before q's writer: q's write positions (= Stamp's numbers).
         let m2 = h.insert(&q.input(), Mark::default()).wait().unwrap();
-        after(10_000);
+        after(10_000 / MIRI_SHRINK);
         // Consumer side, at the head of SeqCheck's pipe: q's read positions.
         let m3 = h.insert(&e_check, Mark::default()).wait().unwrap();
-        after(14_000);
+        after(14_000 / MIRI_SHRINK);
         // A lockstep fragment on a spare cursor slot.
         let mut f = Fragment::<Buf>::new();
         let entry = f.entry();
         let m4 = f.add(Mark::default());
         f.connect(entry, m4);
         let tap = h.attach(&q, f, TeePolicy::Lockstep).wait().unwrap();
-        after(18_000);
+        after(18_000 / MIRI_SHRINK);
         let r3 = h.remove(&m3.value, Removal::Drain).wait().unwrap();
         // A cursor handoff to an async processor on Tokio (e_check is q -> SeqCheck again).
         let zip = h
             .insert_async(&e_check, Compress::default(), Queue::blocks(64), &io)
             .wait()
             .unwrap();
-        after(24_000);
+        after(24_000 / MIRI_SHRINK);
         let r1 = h.remove(&m1.value, Removal::Drain).wait().unwrap();
         let r2 = h.remove(&m2.value, Removal::Discard).wait().unwrap();
         let det = h.detach(&tap.value).wait().unwrap();
@@ -799,6 +815,9 @@ struct OneThread {
     inbox: mpsc::Sender<Pipe>,
     thread: thread::Thread,
     spawned: Arc<AtomicUsize>,
+    /// Miri: joined at the end of the test (Miri fails a test that leaves a thread running).
+    #[cfg(miri)]
+    join: Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 struct Unpark(thread::Thread);
@@ -855,6 +874,8 @@ impl OneThread {
             inbox,
             thread: handle.thread().clone(),
             spawned: Arc::new(AtomicUsize::new(0)),
+            #[cfg(miri)]
+            join: Arc::new(std::sync::Mutex::new(Some(handle))),
         }
     }
 }
@@ -888,7 +909,7 @@ enum Feed {
 /// Runs N blocks through the card's XOR stage on executor `exec` (None: the default
 /// Threads); returns the card's statistics and the outlet's count.
 fn xor_through(exec: Option<(&str, Runtime)>, feed: Feed) -> (demo::sim_fpga::FpgaStats, u64) {
-    const N: u64 = 3000;
+    const N: u64 = 3000 / MIRI_SHRINK;
     let fpga = SimFpga::open(fast_card(1024));
     let rt = exec
         .as_ref()
@@ -953,7 +974,7 @@ fn xor_through(exec: Option<(&str, Runtime)>, feed: Feed) -> (demo::sim_fpga::Fp
 #[test]
 fn r4_device_on_three_executors() {
     within(60, || {
-        const N: u64 = 3000;
+        const N: u64 = 3000 / MIRI_SHRINK;
         let tokio = tokio_rt();
         let custom = OneThread::new();
         let runs = [
@@ -995,6 +1016,15 @@ fn r4_device_on_three_executors() {
         assert_eq!(runs[2].1 .0.bounces, 0);
         // Fails if placement ignored the out-of-crate executor: the device's pipe went to it.
         assert_eq!(custom.spawned.load(SeqCst), 1);
+        // Miri: end the executor thread. It parks with no timeout, so after its last sender is
+        // gone it must be woken to see the disconnect and return.
+        #[cfg(miri)]
+        {
+            let (exec, join) = (custom.thread.clone(), Arc::clone(&custom.join));
+            drop(custom);
+            exec.unpark();
+            join.lock().unwrap().take().unwrap().join().unwrap();
+        }
     });
 }
 
@@ -1075,7 +1105,7 @@ fn r4_abort_with_jobs_on_the_card_quiesces_first() {
 fn ownership_checks_catch_injected_bugs() {
     within(60, || {
         let run = |inject: Inject| {
-            const N: u64 = 2000;
+            const N: u64 = 2000 / MIRI_SHRINK;
             let fpga = SimFpga::open(SimConfig {
                 inject,
                 ..fast_card(256)

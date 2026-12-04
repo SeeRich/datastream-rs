@@ -21,12 +21,16 @@ use datastream_rs::flow::{
 
 // ===================================================================================== helpers
 
+/// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
+/// there; the harness's own time limit still catches a real hang.
+const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
+
 fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(secs))
+    rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK))
         .expect("did not finish in time (lost wakeup or hang)")
 }
 
@@ -35,9 +39,11 @@ fn wait(g: RunningGraph) -> Result<Report, FlowError> {
 }
 
 /// Parks without a timeout backstop.
+/// Under Miri, idle virtual time is skipped and `within` is stretched past 60 s, so a 60 s
+/// backstop would hide a lost wakeup there; park with no practical timeout instead.
 const LONG: WaitStrategy = WaitStrategy::Block {
     batch: 64,
-    timeout: Duration::from_secs(60),
+    timeout: Duration::from_secs(if cfg!(miri) { 1 << 30 } else { 60 }),
 };
 
 fn no_timeout_runtime() -> Runtime {
@@ -320,7 +326,9 @@ fn inlet_flush_wakes_a_consumer_parked_on_a_partial_batch() {
 /// interleaving; this checks the whole stack under real scheduling).
 #[test]
 fn overtaking_subscribers_wake_a_waiting_producer_without_timeouts() {
-    const N: u64 = 20_000;
+    // Miri: pushes and jitter spins are ~10^4x slower; 500 blocks still make the producer
+    // wait on changing blockers.
+    const N: u64 = if cfg!(miri) { 500 } else { 20_000 };
     let mut g = Graph::new();
     let inlet = g.inlet::<u64>();
     let q = g.queue(inlet, Queue::blocks(4).wake_batch(2).low_water(0.75));

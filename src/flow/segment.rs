@@ -370,6 +370,10 @@ mod membarrier {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
 
     pub(super) fn available() -> bool {
+        // Miri cannot run the syscall; it checks the portable path, where both sides fence.
+        if cfg!(miri) {
+            return false;
+        }
         *AVAILABLE.get_or_init(|| {
             #[cfg(all(
                 target_os = "linux",
@@ -1457,6 +1461,12 @@ impl<T: Item + ByteLen> Downstream<T> for QueueTx<T> {
 
     fn control(&mut self, op: &mut dyn Any) {
         let Some(ctl) = op.downcast_mut::<Ctl>() else {
+            #[cfg(all(test, not(loom)))]
+            if let Some(p) = op.downcast_mut::<TestParkedAt>() {
+                p.queues += 1;
+                p.parked &= self.w.test_parked_at(p.pos);
+                p.eager += self.w.test_eager();
+            }
             return;
         };
         match ctl {
@@ -1906,6 +1916,24 @@ impl<T: Item> Segment<T> {
         for root in self.roots.iter_mut() {
             root.control(op);
         }
+    }
+
+    /// Tests only: asks the queue leaves at the roots (not those below a processor or behind a
+    /// lossy tap, which forwards only `Ctl`s) whether every subscriber is parked at `pos`
+    /// (`Writer::test_parked_at`), and how many of their subscribers are eager
+    /// (`Writer::test_eager`). `None`: no such queue leaf at the roots.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_parked_at(&mut self, pos: usize) -> Option<(bool, usize)> {
+        let mut op = TestParkedAt {
+            pos,
+            queues: 0,
+            parked: true,
+            eager: 0,
+        };
+        for root in self.roots.iter_mut() {
+            root.control(&mut op);
+        }
+        (op.queues > 0).then_some((op.parked, op.eager))
     }
 
     /// Applies a tree edit (or any control operation that addresses nodes by id).
@@ -2533,4 +2561,16 @@ impl<T: Item> AsyncEmitter<T> {
         // `seg` is in use while this `&self` call runs.
         unsafe { &mut *self.seg.as_ptr() }.desired_size()
     }
+}
+
+/// Tests only: see [`Segment::test_parked_at`].
+#[cfg(all(test, not(loom)))]
+pub(crate) struct TestParkedAt {
+    pos: usize,
+    /// Queue leaves that answered.
+    queues: usize,
+    /// Every subscriber of every one of them is parked at `pos`.
+    parked: bool,
+    /// Their eager subscribers, summed.
+    eager: usize,
 }

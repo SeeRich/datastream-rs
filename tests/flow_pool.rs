@@ -19,19 +19,23 @@ use datastream_rs::{SharedBlock, WaitStrategy};
 
 // ===================================================================================== helpers
 
+/// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
+/// there; the harness's own time limit still catches a real hang.
+const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
+
 /// Runs `f` on a helper thread so a hang fails the test instead of stalling the suite.
 fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(secs))
+    rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK))
         .expect("did not finish in time")
 }
 
 /// Waits (yielding) until `cond` holds; the deadline is only a hang guard.
 fn wait_until(what: &str, cond: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10 * MIRI_SLACK);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         thread::yield_now();
@@ -551,6 +555,10 @@ fn poll_alloc_registers_once_and_is_woken_by_a_free() {
     let held = pool.try_alloc().unwrap();
     let count = Arc::new(CountWake::default());
     let waker = Waker::from(count.clone());
+    // Miri: `Waker::from` and its clones get distinct vtable copies there, so the best-effort
+    // `will_wake` (pointer equality) fails between them; poll with a clone, like the stored one.
+    #[cfg(miri)]
+    let waker = waker.clone();
     let mut cx = Context::from_waker(&waker);
     assert!(pool.poll_alloc(&mut cx).is_pending());
     assert!(pool.poll_alloc(&mut cx).is_pending());
@@ -668,7 +676,7 @@ fn alloc_async_is_woken_by_a_drop() {
     wait_until("the task is registered", || pool.stats().waiting == 1);
     drop(held);
     let ok = rt
-        .block_on(async { tokio::time::timeout(Duration::from_secs(10), task).await })
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10 * MIRI_SLACK), task).await })
         .expect("the task was not woken")
         .unwrap();
     assert!(ok);
@@ -716,8 +724,9 @@ fn many_threads_dropping_at_once_conserve_credits() {
 fn contended_allocators_never_share_a_block() {
     within(30, || {
         const THREADS: u64 = 8;
-        const ITERS: u64 = 20_000;
-        let pool = BlockPool::new(5, 4096);
+        // Miri: interpreted fills are slow; fewer, smaller rounds keep the 8-on-5 contention.
+        const ITERS: u64 = if cfg!(miri) { 400 } else { 20_000 };
+        let pool = BlockPool::new(5, if cfg!(miri) { 512 } else { 4096 });
         // Half the blocks are last dropped here, on another thread, racing the workers' frees.
         let (to_dropper, dropper_rx) = mpsc::channel::<SharedBlock<Buf>>();
         let dropper = thread::spawn(move || dropper_rx.into_iter().for_each(drop));
@@ -762,12 +771,14 @@ fn tasks_contending_for_a_small_pool_all_finish() {
         .build()
         .unwrap();
     let pool = BlockPool::new(3, 1024);
+    // Miri: interpreted fills are slow; fewer rounds keep the 8-on-3 contention.
+    const ROUNDS: u64 = if cfg!(miri) { 300 } else { 5000 };
     let done = rt.block_on(async {
         let tasks: Vec<_> = (0..8u64)
             .map(|t| {
                 let pool = pool.clone();
                 tokio::spawn(async move {
-                    for i in 0..5000u64 {
+                    for i in 0..ROUNDS {
                         let mut b = pool.alloc_async().await;
                         fill(&mut b, t << 32 | i);
                         if i % 4 == 0 {
@@ -778,7 +789,7 @@ fn tasks_contending_for_a_small_pool_all_finish() {
                 })
             })
             .collect();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(20 * MIRI_SLACK), async {
             for t in tasks {
                 t.await.unwrap();
             }
@@ -788,8 +799,8 @@ fn tasks_contending_for_a_small_pool_all_finish() {
     done.expect("tasks hung on the pool");
     let s = pool.stats();
     assert_eq!(s.available, 3);
-    assert_eq!(s.allocated, 8 * 5000);
-    assert_eq!(s.returned, 8 * 5000);
+    assert_eq!(s.allocated, 8 * ROUNDS);
+    assert_eq!(s.returned, 8 * ROUNDS);
 }
 
 #[test]
@@ -823,7 +834,7 @@ fn threads_and_tasks_share_one_pool() {
             t.join().unwrap();
         }
     });
-    rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), task).await })
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(20 * MIRI_SLACK), task).await })
         .expect("the task hung")
         .unwrap();
     assert_eq!(pool.available(), 2);
@@ -853,7 +864,8 @@ impl Processor for Verify {
 #[test]
 fn pooled_blocks_travel_through_a_graph_and_come_home() {
     within(30, || {
-        const N: u64 = 2000;
+        // Miri: interpreted fills are slow; 200 still recycles each of the 24 blocks ~8 times.
+        const N: u64 = if cfg!(miri) { 200 } else { 2000 };
         // More blocks than the queue has slots: a queue read in place drops passed blocks on
         // the producer's thread, during its pushes (see the pool module's integration notes).
         let pool = BlockPool::new(16 + 8, 4096);
@@ -914,7 +926,7 @@ mod review_fixes {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let _ = tx.send(r);
         });
-        match rx.recv_timeout(Duration::from_secs(secs)) {
+        match rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK)) {
             Ok(Ok(v)) => Some(v),
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
             Err(_) => None,
@@ -930,7 +942,7 @@ mod review_fixes {
         let t0 = Instant::now();
         while !cond() {
             assert!(
-                t0.elapsed() < Duration::from_secs(20),
+                t0.elapsed() < Duration::from_secs(20 * crate::MIRI_SLACK),
                 "timed out waiting for {what}"
             );
             thread::yield_now();

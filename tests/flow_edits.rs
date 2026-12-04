@@ -25,7 +25,11 @@ use datastream_rs::flow::{
 
 // ===================================================================================== helpers
 
-const HANG: Duration = Duration::from_secs(30);
+/// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
+/// there; the harness's own time limit still catches a real hang.
+const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
+
+const HANG: Duration = Duration::from_secs(30 * MIRI_SLACK);
 
 /// Runs `f` on a helper thread so a hang fails the test instead of stalling the suite.
 fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -422,7 +426,12 @@ fn edits_on_the_pushing_thread_itself() {
 #[test]
 fn inline_edits_race_pushes_under_load() {
     within(|| {
-        let n = scaled(400_000);
+        // Miri: interpreted pushes and edits are slow; fewer blocks and rounds keep the race.
+        let (n, max_rounds) = if cfg!(miri) {
+            (2_000, 200)
+        } else {
+            (scaled(400_000), 2000)
+        };
         let mut g = Graph::new();
         let inlet = g.inlet::<u64>();
         let a = g.add(Mark::default());
@@ -436,7 +445,7 @@ fn inline_edits_race_pushes_under_load() {
         let mut edits = 0u64;
         let mut kept = Vec::new();
         for round in 0.. {
-            if p.pushed.load(Acquire) >= n * 3 / 4 || round == 2000 {
+            if p.pushed.load(Acquire) >= n * 3 / 4 || round == max_rounds {
                 break;
             }
             let at = if round % 2 == 0 { &e_out } else { &e_in };
@@ -1528,7 +1537,7 @@ mod review_fixes {
             let r = catch_unwind(AssertUnwindSafe(f));
             let _ = tx.send(r);
         });
-        match rx.recv_timeout(Duration::from_secs(secs)) {
+        match rx.recv_timeout(Duration::from_secs(secs * crate::MIRI_SLACK)) {
             Ok(Ok(v)) => Some(v),
             // A failed assertion inside `f`: fail the test with it.
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
@@ -1545,7 +1554,7 @@ mod review_fixes {
         let t0 = Instant::now();
         while !cond() {
             assert!(
-                t0.elapsed() < Duration::from_secs(20),
+                t0.elapsed() < Duration::from_secs(20 * crate::MIRI_SLACK),
                 "timed out waiting for {what}"
             );
             thread::yield_now();
@@ -1615,7 +1624,7 @@ mod review_fixes {
             if let Some(s) = child.try_wait().unwrap() {
                 break Some(s);
             }
-            if t0.elapsed() > Duration::from_secs(secs) {
+            if t0.elapsed() > Duration::from_secs(secs * crate::MIRI_SLACK) {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -2095,7 +2104,11 @@ mod review_fixes {
         if std::env::var_os(AC7_CHILD).is_none() {
             return;
         }
-        let cycles: usize = if cfg!(debug_assertions) {
+        let cycles: usize = if cfg!(miri) {
+            // Miri: interpreted edits are slow, and it has no guard pages (the overflow is not
+            // observable there); 200 cycles still cover the tap's splice-out path.
+            200
+        } else if cfg!(debug_assertions) {
             5_000
         } else {
             20_000
@@ -2141,6 +2154,10 @@ mod review_fixes {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a process; run the child with -Zmiri-env-set=FLOW_TEST_AC7_CHILD=1"
+    )]
     fn ac7_lossy_attach_detach_cycles_do_not_overflow_the_producer() {
         run_child("ac7_child_lossy_attach_detach_cycles", AC7_CHILD, 120);
     }
@@ -2335,7 +2352,7 @@ mod review_fixes {
             }
             let t0 = Instant::now();
             while c2.load(Acquire) < n {
-                if t0.elapsed() > Duration::from_secs(20) {
+                if t0.elapsed() > Duration::from_secs(20 * crate::MIRI_SLACK) {
                     return Err(c2.load(Acquire));
                 }
                 thread::yield_now();
@@ -2430,7 +2447,9 @@ mod review_fixes {
     fn storm_edits_on_tokio() {
         let rt = tokio_rt(3);
         let runtime = Runtime::new().with("io", Tokio::new(rt.handle().clone()));
-        edit_storm(runtime, "io", storm_len());
+        // Miri: interpreted Tokio is slow; a shorter storm still races every edit kind.
+        let n = if cfg!(miri) { 4_000 } else { storm_len() };
+        edit_storm(runtime, "io", n);
     }
 
     // ------------------------------------------------------------------------------------ M2
@@ -2603,13 +2622,15 @@ mod review_fixes {
         }
         tx.flush();
         let base = handle.describe();
+        // Miri: an interpreted edit cycle takes about a second; fewer cycles fit its time limit.
+        let cycles = if cfg!(miri) { 80 } else { 200 };
         let settled = || {
             let t = handle.describe();
             t.nodes.len() == base.nodes.len()
                 && t.queues.len() == base.queues.len()
                 && t.edges.len() == base.edges.len()
         };
-        let async_per_cycle = growth_per_cycle(200, settled, || {
+        let async_per_cycle = growth_per_cycle(cycles, settled, || {
             let w = handle
                 .insert_async(&sub_b, Fwd, Queue::blocks(8), &exec)
                 .wait()
@@ -2619,7 +2640,7 @@ mod review_fixes {
                 .wait()
                 .unwrap();
         });
-        let attach_per_cycle = growth_per_cycle(200, settled, || {
+        let attach_per_cycle = growth_per_cycle(cycles, settled, || {
             let mut f = Fragment::<u64>::new();
             let c = f.add(Count::default());
             let entry = f.entry();
@@ -2628,7 +2649,7 @@ mod review_fixes {
             handle.detach(&e.value).wait().unwrap();
         });
         let mut i = 0u64;
-        let tap_per_cycle = growth_per_cycle(200, settled, || {
+        let tap_per_cycle = growth_per_cycle(cycles, settled, || {
             let mut f = Fragment::<u64>::new();
             let c = f.add(Count::default());
             let entry = f.entry();
@@ -2666,6 +2687,10 @@ mod review_fixes {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns a process; run the child with -Zmiri-env-set=FLOW_TEST_LEAK_CHILD=1"
+    )]
     fn m3_m6_edit_cycles_do_not_leak() {
         run_child("m3_m6_child_edit_cycles", LEAK_CHILD, 120);
     }
@@ -2775,7 +2800,9 @@ mod review_fixes {
 
     #[test]
     fn s2_items_dropped_exactly_once_across_joins_leaves_and_handoffs() {
-        let n: u64 = if cfg!(debug_assertions) {
+        let n: u64 = if cfg!(miri) {
+            2_000 // Miri: interpreted pushes and edits are slow.
+        } else if cfg!(debug_assertions) {
             10_000
         } else {
             30_000
@@ -3448,16 +3475,28 @@ mod review_fixes {
         }
 
         #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "spawns a process; run the child with -Zmiri-env-set=FLOW_TEST_C1_CHILD=1"
+        )]
         fn c1_close_from_with_processor_on_its_own_inlet_panics() {
             within(60, || run_child("round2::c1_child_close", C1_CHILD, 50));
         }
 
         #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "spawns a process; run the child with -Zmiri-env-set=FLOW_TEST_C1_CHILD=1"
+        )]
         fn c1_abort_from_with_processor_on_its_own_inlet_panics() {
             within(60, || run_child("round2::c1_child_abort", C1_CHILD, 50));
         }
 
         #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "spawns a process; run the child with -Zmiri-env-set=FLOW_TEST_C1_CHILD=1"
+        )]
         fn c1_push_on_a_moved_inlet_from_with_processor_panics() {
             within(60, || {
                 run_child("round2::c1_child_moved_push", C1_CHILD, 50)
@@ -3643,6 +3682,12 @@ mod review_fixes {
         const L5_CHILD: &str = "FLOW_TEST_L5_CHILD";
 
         fn stop_drain_threads() -> usize {
+            // Miri: interpreted threads are not in /proc (and isolation forbids reading it), so
+            // under Miri the thread-count checks are vacuous: "at most one helper" is not
+            // checked there, only (by Miri's own exit check) that no helper outlives the test.
+            if cfg!(miri) {
+                return 0;
+            }
             std::fs::read_dir("/proc/self/task")
                 .unwrap()
                 .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
@@ -3679,6 +3724,10 @@ mod review_fixes {
         }
 
         #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "spawns a process; run the child with -Zmiri-env-set=FLOW_TEST_L5_CHILD=1"
+        )]
         fn l5_repeated_dropped_stop_drains_share_one_helper() {
             within(60, || {
                 run_child(

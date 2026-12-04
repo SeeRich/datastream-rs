@@ -125,10 +125,12 @@
 //!   default), or park without a timeout whatever their batch (every Tokio task:
 //!   `Reader::set_no_timeout`). While at least one is live, every publish is fenced, so they
 //!   get the full Dekker guarantee: woken as soon as their batch is waiting, with no lost
-//!   wakeups. A reader counts itself in `eager` when it is created (through `queue` or
-//!   `Writer::subscribe`, both ordered before the producer's later publishes) or when it is
-//!   made eager, which must happen before the producer publishes to it concurrently
-//!   (executors do it in `spawn`, before any inlet can push).
+//!   wakeups. The batch counts from the cursor where they parked (`wake_at` is cursor +
+//!   batch), not from any boundary of the producer's: one that parks partway through a burst
+//!   waits for its own batch, a flush or the seal. A reader counts itself in `eager` when it
+//!   is created (through `queue` or `Writer::subscribe`, both ordered before the producer's
+//!   later publishes) or when it is made eager, which must happen before the producer
+//!   publishes to it concurrently (executors do it in `spawn`, before any inlet can push).
 //! - **Lazy subscribers** (wake batch above 1 and a park timeout: threads) are woken only once
 //!   a batch is waiting anyway, or by `Writer::flush`. An unfenced publish may miss one that
 //!   is parking at that moment (its `sleepers` increment not yet visible while our `published`
@@ -140,8 +142,10 @@
 //!   their park timeout. So a waiter without a timeout must be eager, or it could sleep on a
 //!   full batch until the producer's next publish. The loom models
 //!   `lazy_subscriber_woken_by_flush_after_unfenced_publishes`,
-//!   `eager_subscriber_beside_lazy_one_needs_no_flush` and
-//!   `no_timeout_subscriber_is_woken_by_the_publish_that_fills_its_batch` cover both kinds.
+//!   `eager_subscriber_beside_lazy_one_needs_no_flush`,
+//!   `no_timeout_subscriber_is_woken_by_the_publish_that_fills_its_batch` and
+//!   `no_timeout_subscriber_parked_at_p_is_woken_by_the_publish_of_p_plus_batch` cover both
+//!   kinds.
 //!
 //! loom treats SeqCst accesses as AcqRel, so under `--cfg loom` every SeqCst store/load pair
 //! above also gets the `fence(SeqCst)` loom does model (`sync::sc_load_fence`, placed right
@@ -544,6 +548,10 @@ struct Cursor {
     /// Wake this sleeper once `published >= wake_at`.
     wake_at: AtomicUsize,
     waker: AtomicWaker,
+    /// Tests only: the cursor position of a park whose recheck found nothing new, until the
+    /// registration is cancelled (`GONE` otherwise). See [`Writer::test_parked_at`].
+    #[cfg(test)]
+    parked_at: AtomicUsize,
 }
 
 struct ProducerWait {
@@ -712,6 +720,45 @@ impl<T> Shared<T> {
     }
 }
 
+#[cfg(test)]
+impl<T> Writer<T> {
+    /// Tests only: every live subscriber is parked at `pos` and committed to it: registered,
+    /// its recheck found nothing new, and this writer has not woken it since. This is a
+    /// snapshot. If nothing but that wake polls it again (a sync pipe or async head run as a
+    /// Tokio task with no spin and no spin hint, whose task nothing else wakes), a no-timeout
+    /// subscriber is then woken by the publish of `pos` plus its wake batch (its batch counts
+    /// from where it parks: `wake_at` is cursor + batch). A subscriber polled again some other
+    /// way (a merge head going on to its other inputs after registering, a spinning `try_run`,
+    /// a thread's park timeout, another wake of its task) unregisters and reads on, and
+    /// nothing orders that before these loads, so it may still read as parked here; the graph
+    /// test that uses this hook has none of these. Its flag and cursor alone would not tell:
+    /// between its registration and its recheck a publish still lets it read on and park
+    /// further along, where one batch more no longer wakes it.
+    ///
+    /// The subscriber's Release store of `parked_at` follows its recheck of `published`; seen
+    /// here (Acquire), that recheck and its stores of `wake_at` and the flag happen before any
+    /// publish the caller makes next, so the recheck missed it and the fenced publish sees
+    /// the flag and `wake_at`.
+    ///
+    /// The flag is loaded first: a subscriber polled again cancels its marker before it
+    /// clears the flag and re-registers, so a flag seen set by a later registration also
+    /// shows that cancellation, and an earlier park's marker cannot pass for this one (the
+    /// loom model `test_parked_at_never_passes_an_earlier_parks_marker` fails with the
+    /// marker loaded first).
+    pub(crate) fn test_parked_at(&self, pos: usize) -> bool {
+        self.shared.cursors.iter().all(|c| {
+            c.next.load(Acquire) == GONE
+                || (c.sleeping.load(SeqCst) && c.parked_at.load(Acquire) == pos)
+        })
+    }
+
+    /// Tests only: the live subscribers counted eager (see "Publishing" in the module docs).
+    #[cfg(not(loom))]
+    pub(crate) fn test_eager(&self) -> usize {
+        self.shared.eager.load(SeqCst)
+    }
+}
+
 /// Ring slots of a queue configured by `cfg` (a power of two).
 pub(crate) fn slot_capacity(cfg: &Queue) -> usize {
     match cfg.hwm {
@@ -793,6 +840,8 @@ fn make_queue<T>(
                     sleeping: AtomicBool::new(false),
                     wake_at: AtomicUsize::new(0),
                     waker: AtomicWaker::new(),
+                    #[cfg(test)]
+                    parked_at: AtomicUsize::new(GONE),
                 })
             })
             .collect(),
@@ -1574,6 +1623,8 @@ impl<T> Reader<T> {
     fn unregister(&mut self) {
         self.registered = false;
         let shared = &*self.shared;
+        #[cfg(test)]
+        shared.cursors[self.index].parked_at.store(GONE, Relaxed);
         if shared.cursors[self.index].sleeping.swap(false, AcqRel) {
             shared.sleepers.fetch_sub(1, AcqRel);
         }
@@ -1684,6 +1735,14 @@ impl<T> Reader<T> {
             return true;
         }
         self.idle_check_producer();
+        // Committed to sleep at `next` (`wake_at` stored, recheck past). The caller returns
+        // Pending; a merge head may still read its other inputs, and a spinning Tokio task or
+        // a thread on its park timeout polls again without a wake. Release: see
+        // `Writer::test_parked_at`.
+        #[cfg(test)]
+        self.shared.cursors[self.index]
+            .parked_at
+            .store(self.next, Release);
         false
     }
 
@@ -1887,6 +1946,8 @@ mod tests {
 
     #[test]
     fn every_subscriber_sees_every_item_in_order_with_parking_on_both_sides() {
+        // Miri: interpreted pushes are ~10^4x slower; 1000 items still wrap every ring 15+ times.
+        const N: u64 = if cfg!(miri) { 1_000 } else { 20_000 };
         for (depth, wake_batch) in [(2, 1), (16, 4), (64, 64)] {
             let cfg = Queue::blocks(depth).wake_batch(wake_batch);
             let (mut w, readers) = queue::<u64>(&cfg, 3);
@@ -1894,7 +1955,7 @@ mod tests {
                 .into_iter()
                 .map(|r| thread::spawn(move || drain_parking(r)))
                 .collect();
-            for i in 0..20_000 {
+            for i in 0..N {
                 push_parking(&mut w, i).unwrap();
                 if i % 7 == 0 {
                     w.publish();
@@ -1902,7 +1963,7 @@ mod tests {
             }
             w.seal(End::Close);
             for h in handles {
-                assert_eq!(h.join().unwrap(), (0..20_000).collect::<Vec<_>>());
+                assert_eq!(h.join().unwrap(), (0..N).collect::<Vec<_>>());
             }
             assert!(w.stats().snapshot().peak_blocks <= depth);
         }
@@ -2110,6 +2171,9 @@ mod tests {
         // The producer parks without a timeout: if consumers did not wake it, this would hang.
         let cfg = Queue::blocks(8).low_water(0.5);
         let (mut w, readers) = queue::<u64>(&cfg, 2);
+        // Miri: an interpreted push costs ms of virtual time; 50 us would not make the
+        // consumers slower than the producer there.
+        let per_item = Duration::from_micros(if cfg!(miri) { 10_000 } else { 50 });
         let handles: Vec<_> = readers
             .into_iter()
             .map(|mut r| {
@@ -2117,7 +2181,7 @@ mod tests {
                     let mut n = 0u64;
                     loop {
                         match r.try_batch(3, |_| {
-                            thread::sleep(Duration::from_micros(50));
+                            thread::sleep(per_item);
                             ControlFlow::Continue(())
                         }) {
                             Batch::Items(k) => n += k as u64,
@@ -2137,7 +2201,8 @@ mod tests {
             tx.send(w.stats().snapshot()).unwrap();
         });
         let stats = rx
-            .recv_timeout(Duration::from_secs(20))
+            // Miri: interpreted code is orders of magnitude slower than native.
+            .recv_timeout(Duration::from_secs(if cfg!(miri) { 2000 } else { 20 }))
             .expect("producer hung: a consumer failed to wake it");
         producer.join().unwrap();
         for h in handles {
@@ -2996,6 +3061,68 @@ mod loom {
             }
             let (seen, r) = h.join().unwrap();
             assert_eq!(seen, vec![0, 1]);
+            drop(r);
+            drop(w);
+        });
+    }
+
+    /// What the graph test
+    /// `tokio_task_with_a_wake_batch_is_woken_by_the_push_that_fills_it` waits for before each
+    /// burst is precondition enough: a no-timeout subscriber seen parked at 0 by
+    /// `test_parked_at` is woken by exactly one batch of pushes (2), with no flush. Without
+    /// that wait it may read item 0 first and park at 1, where its batch is not filled until
+    /// item 2 (by design; the model above pushes a third item for that), and loom reports a
+    /// deadlock; it does too if the wait only checks the flag and cursor, which are set before
+    /// the recheck.
+    #[test]
+    fn no_timeout_subscriber_parked_at_p_is_woken_by_the_publish_of_p_plus_batch() {
+        model(3, || {
+            let cfg = Queue::blocks(4).spare(0).wake_batch(2);
+            let (mut w, mut readers) = queue::<usize>(&cfg, 1);
+            let mut r = readers.pop().unwrap();
+            r.set_no_timeout(true);
+            let h = thread::spawn(move || read_park_n(r, 2));
+            while !w.test_parked_at(0) {
+                thread::yield_now();
+            }
+            push_spin(&mut w, 0);
+            push_spin(&mut w, 1);
+            let (seen, r) = h.join().unwrap();
+            assert_eq!(seen, vec![0, 1]);
+            drop(r);
+            drop(w);
+        });
+    }
+
+    /// The stale-marker half of `Writer::test_parked_at`'s argument: the subscriber parks at
+    /// 0, the batch 0..2 wakes it, and it parks again at 2. Meanwhile `test_parked_at(0)` must
+    /// never pass on the old marker together with the new registration's flag (it can with
+    /// the marker loaded before the flag), and `test_parked_at(2)` must be precondition
+    /// enough for the second batch.
+    #[test]
+    fn test_parked_at_never_passes_an_earlier_parks_marker() {
+        model(3, || {
+            let cfg = Queue::blocks(4).spare(0).wake_batch(2);
+            let (mut w, mut readers) = queue::<usize>(&cfg, 1);
+            let mut r = readers.pop().unwrap();
+            r.set_no_timeout(true);
+            let h = thread::spawn(move || read_park_n(r, 4));
+            while !w.test_parked_at(0) {
+                thread::yield_now();
+            }
+            push_spin(&mut w, 0);
+            push_spin(&mut w, 1);
+            loop {
+                assert!(!w.test_parked_at(0), "an earlier park's marker passed");
+                if w.test_parked_at(2) {
+                    break;
+                }
+                thread::yield_now();
+            }
+            push_spin(&mut w, 2);
+            push_spin(&mut w, 3);
+            let (seen, r) = h.join().unwrap();
+            assert_eq!(seen, vec![0, 1, 2, 3]);
             drop(r);
             drop(w);
         });
