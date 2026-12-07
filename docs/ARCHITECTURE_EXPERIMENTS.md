@@ -1510,11 +1510,11 @@ Every table below lists the median (min–max spread) of 5 interleaved rounds, o
 The 64 KiB rows are within noise everywhere. Of the read rows that the gate covers, only the inlet lock is clearly free. The slot locks may cost 4–7% at 4 KiB, which is near the gate and not resolved here.
 
 **How the run was made**
-- **Quiet guard.** The run used a scratch copy of `experiments/interleave.sh` whose activity check ignores stopped processes. A Miri campaign was paused with SIGSTOP for the run (64 processes in state T, 0% CPU). Otherwise the guard was unchanged:
+- **Quiet guard.** The run used a scratch copy of `experiments/interleave.sh` whose activity check ignores stopped processes. Just before the run, a Miri campaign was paused with SIGSTOP (64 processes in state T, 0% CPU). It was then killed at 09:07, about when the run started (09:07:30), so a paused process could not have held the guard either way. Otherwise the guard was unchanged:
   - CPU had to be below 10% before each group;
   - the foreign-CPU sampler's limit was 1.5 cores;
   - no group was discarded or rerun.
-- **Load.** The 1-minute load average was 4.60 at the start and falling from the paused campaign. The CPU was idle.
+- **Load.** The 1-minute load average was 4.60 at the start, still falling after the campaign stopped. The CPU was idle.
 - **Reruns.** The two groups whose HEAD spread was widest were rerun at 11 rounds (marked). Transport × 1's per-round values come from 7 more plain round-robin rounds without the guard, at a load of 1.6. Both are at the end of the raw file.
 - **Codegen.** `vpgather` count in the read kernel is 0 in all six binaries.
 - **Verification.** Each variant passes the release suites (`cargo test --release --features flow,tokio,futures`). Beyond that:
