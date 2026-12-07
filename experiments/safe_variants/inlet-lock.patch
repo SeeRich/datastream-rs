@@ -1,0 +1,1379 @@
+diff --git a/src/flow/io.rs b/src/flow/io.rs
+index 81b3218..a31f91b 100644
+--- a/src/flow/io.rs
++++ b/src/flow/io.rs
+@@ -18,9 +18,10 @@ use super::pipe::{block_on_poll, panic_message, Completion, Idle, ThreadWake};
+ use super::pool::{BlockPool, Buf, Registration, WaitKey};
+ use super::queue::{Batch, EdgeStats, Reader};
+ use super::segment::{
+-    heavy_barrier_available, release_grave, AnySeg, AsyncProcessor, Own, SegCtl, SegRef, HELD,
+-    STOPPED,
++    release_grave, AnySeg, AsyncProcessor, Own, SegCtl, SegRef, Segment, LOCKREQ_MASK,
++    STASH_MASK, STOPPED,
+ };
++use parking_lot::MutexGuard;
+ use super::{End, FlowError, Item, QueueStats, Reason};
+ use crate::{Processor, SharedBlock, WaitStrategy, WritableBlock};
+ 
+@@ -108,9 +109,6 @@ pub struct Inlet<T: Item> {
+     wait: WaitStrategy,
+     /// Reported to the completion already.
+     done: bool,
+-    /// Editors use membarrier, so the push window needs only a compiler fence (see
+-    /// [`Bias`](super::segment::Bias)).
+-    heavy: bool,
+     waker: Option<(std::thread::ThreadId, Waker)>,
+     /// The pool of an inlet built by `Graph::inlet_with_pool`.
+     pool: Option<BlockPool>,
+@@ -122,6 +120,10 @@ pub struct Inlet<T: Item> {
+     close_started: bool,
+ }
+ 
++/// SAFE-VARIANT (inlet lock per push): the inlet holds its segment through a guard, one per
++/// push (one per window for `push_shared_batch`), never between calls.
++type SegGuard<'a, T> = MutexGuard<'a, Segment<T>>;
++
+ impl<T: Item> Inlet<T> {
+     pub(crate) fn new(
+         seg: SegRef<T>,
+@@ -137,7 +139,6 @@ impl<T: Item> Inlet<T> {
+             name,
+             wait: WaitStrategy::default(),
+             done: false,
+-            heavy: heavy_barrier_available(),
+             waker: None,
+             pool,
+             pool_wait: WaitKey::default(),
+@@ -171,18 +172,17 @@ impl<T: Item> Inlet<T> {
+ 
+     #[cfg(all(test, not(loom)))]
+     fn test_queues(&mut self, pos: u64) -> (bool, usize) {
+-        self.own_blocking().expect("the inlet has ended");
+-        // SAFETY: owned (see `own_blocking`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++        let seg_ref = Arc::clone(&self.seg);
++        let mut seg = self.own_blocking_on(&seg_ref).expect("the inlet has ended");
+         let answer = seg.test_parked_at(pos as usize);
+-        self.ctl.bias.exit();
++        drop(seg);
+         answer.expect("the inlet feeds no queue directly")
+     }
+ 
+     /// Pushes a new block. Waits (parks the thread) first if the previous push left blocks
+-    /// stashed at a full queue. Costs no lock, and no fence unless a consumer is parked or has
+-    /// a wake batch of 1 (see the costs table in the [module docs](super)). Blocking: inside a
+-    /// task use [`send`](Self::send) (on a current-thread runtime a wait here never ends).
++    /// stashed at a full queue. SAFE-VARIANT: takes the segment lock for the push (two locked
++    /// instructions). Blocking: inside a task use [`send`](Self::send) (on a current-thread
++    /// runtime a wait here never ends).
+     pub fn push(&mut self, value: T) -> Result<(), Closed<T>> {
+         self.push_shared(SharedBlock::new(value))
+     }
+@@ -196,19 +196,25 @@ impl<T: Item> Inlet<T> {
+                 reason,
+             });
+         }
+-        if self.ctl.bias.enter(self.heavy) != HELD {
++        let mut forced = false;
++        let mut seg = loop {
++            if let Some(g) = self.seg.try_lock() {
++                let f = self.ctl.flags();
++                if f == 0 || (forced && f & !STASH_MASK == 0) {
++                    break g;
++                }
++            }
+             if let Err(reason) = self.own_push_slow() {
+                 return Err(Closed {
+                     block: Some(block),
+                     reason,
+                 });
+             }
+-        }
+-        // SAFETY: the inlet owns the segment (push window open, lock held, no editor).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++            forced = true;
++        };
+         // The segment's queue leaves publish each block as they write it (`publish_each`).
+         let r = catch_unwind(AssertUnwindSafe(|| seg.push_shared(block)));
+-        self.ctl.bias.exit();
++        drop(seg);
+         match r {
+             Ok(()) => Ok(()),
+             Err(payload) => Err(Closed {
+@@ -236,28 +242,34 @@ impl<T: Item> Inlet<T> {
+                     reason,
+                 });
+             }
+-            if self.ctl.bias.enter(self.heavy) != HELD {
++            let mut forced = false;
++            let mut seg = loop {
++                if let Some(g) = self.seg.try_lock() {
++                    let f = self.ctl.flags();
++                    if f == 0 || (forced && f & !STASH_MASK == 0) {
++                        break g;
++                    }
++                }
+                 if let Err(reason) = self.own_push_slow() {
+                     return Err(Closed {
+                         block: blocks.next(),
+                         reason,
+                     });
+                 }
+-            }
+-            // SAFETY: the inlet owns the segment (push window open, lock held, no editor).
+-            let seg = unsafe { &mut *self.seg.data_ptr() };
++                forced = true;
++            };
+             let ctl = &*self.ctl;
+             let r = catch_unwind(AssertUnwindSafe(|| {
+                 for b in blocks.by_ref() {
+                     seg.push_shared(b);
+                     // A stash, an editor or a stop ends the window (the same single load as
+                     // the stash check alone).
+-                    if ctl.flags() != HELD {
++                    if ctl.flags() != 0 {
+                         break;
+                     }
+                 }
+             }));
+-            self.ctl.bias.exit();
++            drop(seg);
+             if let Err(payload) = r {
+                 return Err(Closed {
+                     block: None,
+@@ -278,7 +290,7 @@ impl<T: Item> Inlet<T> {
+                 reason,
+             }));
+         }
+-        match self.poll_own(None) {
++        let mut seg = match Self::poll_own(&self.seg, &self.ctl, None) {
+             Poll::Pending => return Err(TryPushError::Full(block)),
+             Poll::Ready(Err(reason)) => {
+                 return Err(TryPushError::Closed(Closed {
+@@ -286,12 +298,10 @@ impl<T: Item> Inlet<T> {
+                     reason,
+                 }))
+             }
+-            Poll::Ready(Ok(())) => {}
+-        }
+-        // SAFETY: owned (see `poll_own`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++            Poll::Ready(Ok(g)) => g,
++        };
+         if !seg.try_ready(None) {
+-            self.ctl.bias.exit();
++            drop(seg);
+             return match self.check() {
+                 Err(reason) => Err(TryPushError::Closed(Closed {
+                     block: Some(block),
+@@ -301,7 +311,7 @@ impl<T: Item> Inlet<T> {
+             };
+         }
+         let r = catch_unwind(AssertUnwindSafe(|| seg.push_shared(block)));
+-        self.ctl.bias.exit();
++        drop(seg);
+         r.map_err(|payload| {
+             TryPushError::Closed(Closed {
+                 block: None,
+@@ -334,32 +344,28 @@ impl<T: Item> Inlet<T> {
+     /// stashed; registers `cx` with the full queues otherwise. Errors once the stream ended.
+     pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), FlowError>> {
+         self.check()?;
+-        match self.poll_own(Some(cx.waker())) {
++        let mut seg = match Self::poll_own(&self.seg, &self.ctl, Some(cx.waker())) {
+             Poll::Pending => return Poll::Pending,
+             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+-            Poll::Ready(Ok(())) => {}
+-        }
+-        // SAFETY: owned (see `poll_own`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++            Poll::Ready(Ok(g)) => g,
++        };
+         let ready = seg.try_ready(Some(cx.waker()));
+-        self.ctl.bias.exit();
++        drop(seg);
+         self.check()?;
+         if ready {
+             Poll::Ready(Ok(()))
+         } else {
+-            // The task may sleep for long: let go of the segment meanwhile. A stop (or any
+-            // edit) wakes it too: see `park_ready`.
++            // A stop (or any edit) wakes the task too: see `park_ready`.
+             self.park_ready(cx.waker())
+         }
+     }
+ 
+-    /// Before an async wait (Pending): lets go of the segment, and registers `waker` with the
+-    /// segment's driver slot, which every editor wakes when it releases the segment, so that a
+-    /// [`GraphHandle::stop`] that seals the queues (or drops what the task waits for) is seen.
+-    /// Rechecks for a stop after registering: Ready with the stop's error if one came first.
++    /// Before an async wait (Pending): registers `waker` with the segment's driver slot, which
++    /// every editor wakes when it releases the segment, so that a [`GraphHandle::stop`] that
++    /// seals the queues (or drops what the task waits for) is seen. Rechecks for a stop after
++    /// registering: Ready with the stop's error if one came first.
+     fn park_ready<R>(&mut self, waker: &Waker) -> Poll<Result<R, FlowError>> {
+         self.ctl.driver.register(waker);
+-        self.ctl.bias.let_go(&*self.seg);
+         if self
+             .ctl
+             .bias
+@@ -398,22 +404,6 @@ impl<T: Item> Inlet<T> {
+     pub fn desired_size(&self) -> isize {
+         // From inside an edit of its own segment the lock below is the editor's: never ours.
+         self.ctl.assert_not_editor();
+-        // Through `&self` the inlet cannot use the lock it may hold (another `&self` call may
+-        // run at the same time), so it gives the bias up and locks normally; the next push
+-        // takes it again.
+-        if self.ctl.flags() & HELD != 0
+-            && self
+-                .ctl
+-                .bias
+-                .flags
+-                .fetch_and(!HELD, std::sync::atomic::Ordering::AcqRel)
+-                & HELD
+-                != 0
+-        {
+-            // SAFETY: clearing HELD made this call the owner of the lock the inlet took, and no
+-            // `&mut self` access (which could be inside a push) runs while `&self` is borrowed.
+-            unsafe { self.seg.force_unlock_fair() };
+-        }
+         self.seg.lock().desired_size()
+     }
+ 
+@@ -450,8 +440,7 @@ impl<T: Item> Inlet<T> {
+     /// for a full wake batch ([`Queue::wake_batch`](super::Queue::wake_batch)), so they see
+     /// those blocks now rather than when the batch fills or their park timeout expires. Pushes
+     /// publish but do not wake such consumers (an inlet cannot tell when its producer pauses);
+-    /// call this after the last push of a burst when latency matters. Also lets go of the
+-    /// segment lock the inlet keeps between pushes.
++    /// call this after the last push of a burst when latency matters.
+     ///
+     /// A push into a full queue returns with its block held in the inlet's stash (see the
+     /// [type docs](Self)); `flush` first waits (parking the thread, per
+@@ -474,13 +463,11 @@ impl<T: Item> Inlet<T> {
+                 return;
+             }
+         }
+-        if self.own_blocking().is_err() {
++        let seg_ref = Arc::clone(&self.seg);
++        let Ok(mut seg) = self.own_blocking_on(&seg_ref) else {
+             return;
+-        }
+-        // SAFETY: owned (see `own_blocking`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++        };
+         seg.flush();
+-        self.ctl.bias.let_go(&*self.seg);
+     }
+ 
+     /// [`flush`](Self::flush) without blocking the thread: awaits until the blocks a push left
+@@ -499,14 +486,12 @@ impl<T: Item> Inlet<T> {
+                 Poll::Ready(r) => r?,
+             }
+         }
+-        match self.poll_own(Some(cx.waker())) {
++        let mut seg = match Self::poll_own(&self.seg, &self.ctl, Some(cx.waker())) {
+             Poll::Pending => return Poll::Pending,
+             Poll::Ready(r) => r?,
+-        }
+-        // SAFETY: owned (see `poll_own`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++        };
+         seg.flush();
+-        self.ctl.bias.let_go(&*self.seg);
++        drop(seg);
+         Poll::Ready(self.check())
+     }
+ 
+@@ -518,71 +503,57 @@ impl<T: Item> Inlet<T> {
+         }
+     }
+ 
+-    // ---- internals: owning the segment
++    // ---- internals: owning the segment (SAFE-VARIANT)
+     //
+-    // The inlet owns its segment while its push window is open, it holds the lock (HELD) and
+-    // no editor waits (see `segment::Bias`). The lock may be released on another thread than
+-    // the one that took it (the inlet is `Send`): parking_lot's raw mutex has no owner.
++    // The inlet owns its segment while it holds a guard of the segment lock and no editor
++    // waits. It takes the guard for each push (or batch window) and drops it before returning.
+ 
+-    /// The slow path of a push: takes the lock or waits for an editor (backing off like an
+-    /// idle pipe thread), then waits for a stash to drain (D4). Returns owning the segment, or
+-    /// with the window closed on error.
+-    #[cold]
+-    #[inline(never)]
+-    fn own_push_slow(&mut self) -> Result<(), FlowError> {
+-        let mut idle = Idle::new();
++    /// Locks the segment unless an editor wants it or it was stopped. A stash may be pending.
++    /// Never waits: a lock held by someone else is an editor's (editors announce themselves
++    /// before they lock, and uncount themselves after they unlock).
++    #[inline]
++    fn try_own<'a>(seg: &'a SegRef<T>, ctl: &SegCtl) -> Result<SegGuard<'a, T>, Own> {
+         loop {
+-            let waker = idle.parks().then(|| self.thread_waker());
+-            match self.poll_own(waker.as_ref()) {
+-                Poll::Ready(Ok(())) => {}
+-                Poll::Ready(Err(e)) => return Err(e),
+-                Poll::Pending => {
+-                    self.wait_editor(&mut idle);
+-                    continue;
+-                }
++            let f = ctl.bias.flags.load(std::sync::atomic::Ordering::Acquire);
++            if f & STOPPED != 0 {
++                return Err(Own::Stopped);
+             }
+-            if !self.ctl.stashed() {
+-                return Ok(());
++            if f & LOCKREQ_MASK != 0 {
++                return Err(Own::Busy);
+             }
+-            // D4: no new input while a queue leaf holds a stash. Wait with the same backoff as
+-            // an idle pipe thread (exponential spin, a few yields, then parking with a waker
+-            // for `WaitStrategy::Block`), so a producer that outruns its consumers does not
+-            // poll their cursors back to back.
+-            // SAFETY: owned (see `poll_own`).
+-            let seg = unsafe { &mut *self.seg.data_ptr() };
+-            if seg.try_drain(waker.as_ref()) || seg.cancelled() {
+-                if let Err(e) = self.check() {
+-                    self.ctl.bias.exit();
+-                    return Err(e);
+-                }
+-                return Ok(());
++            let Some(g) = seg.try_lock() else {
++                std::hint::spin_loop();
++                continue;
++            };
++            let f = ctl.flags();
++            if f & STOPPED != 0 {
++                return Err(Own::Stopped);
+             }
+-            // Before waiting: an editor may take the segment meanwhile. A parked thread also
+-            // waits on the driver slot, which every editor wakes when it releases the segment:
+-            // a stop seals nothing while a stash is pending (a drain stop pushes it later), so
+-            // only that wake ends the park before its timeout. Registered while the segment is
+-            // still owned, so no editor can come in between.
+-            if let Some(w) = &waker {
+-                self.ctl.driver.register(w);
++            if f & LOCKREQ_MASK != 0 {
++                MutexGuard::unlock_fair(g);
++                return Err(Own::Busy);
+             }
+-            self.ctl.bias.let_go(&*self.seg);
+-            idle.wait(self.wait);
++            return Ok(g);
+         }
+     }
+ 
+-    /// Makes the inlet the segment's owner (window open) if no editor is at work. Pending while
+-    /// one is, with `waker` (if any) registered to be woken when it finishes.
+-    fn poll_own(&mut self, waker: Option<&Waker>) -> Poll<Result<(), FlowError>> {
++    /// The segment's guard if no editor is at work. Pending while one is, with `waker` (if any)
++    /// registered to be woken when it finishes.
++    fn poll_own<'a>(
++        seg: &'a SegRef<T>,
++        ctl: &SegCtl,
++        waker: Option<&Waker>,
++    ) -> Poll<Result<SegGuard<'a, T>, FlowError>> {
+         loop {
+-            match self.ctl.bias.try_own(self.heavy, &*self.seg) {
+-                Own::Owned => return Poll::Ready(Ok(())),
+-                Own::Stopped => return Poll::Ready(Err(self.ctl.stop_error())),
+-                Own::Busy => {
++            match Self::try_own(seg, ctl) {
++                Ok(g) => return Poll::Ready(Ok(g)),
++                Err(Own::Stopped) => return Poll::Ready(Err(ctl.stop_error())),
++                Err(Own::Busy) => {
+                     let Some(w) = waker else {
+                         return Poll::Pending;
+                     };
+-                    self.ctl.driver.register(w);
+-                    if self.ctl.bias.busy() {
++                    ctl.driver.register(w);
++                    if ctl.bias.busy() {
+                         return Poll::Pending;
+                     }
+                 }
+@@ -590,22 +561,78 @@ impl<T: Item> Inlet<T> {
+         }
+     }
+ 
+-    /// [`poll_own`](Self::poll_own), waiting (with the inlet's backoff) while an editor works.
+-    fn own_blocking(&mut self) -> Result<(), FlowError> {
++    /// [`poll_own`](Self::poll_own) on `seg` (a clone of the inlet's), waiting (with the
++    /// inlet's backoff) while an editor works. For cold paths: the clone lets the guard live
++    /// across `&mut self` calls.
++    fn own_blocking_on<'a>(&mut self, seg: &'a SegRef<T>) -> Result<SegGuard<'a, T>, FlowError> {
+         let mut idle = Idle::new();
+         loop {
+             let waker = idle.parks().then(|| self.thread_waker());
+-            match self.poll_own(waker.as_ref()) {
++            match Self::poll_own(seg, &self.ctl, waker.as_ref()) {
+                 Poll::Ready(r) => return r,
+                 Poll::Pending => self.wait_editor(&mut idle),
+             }
+         }
+     }
+ 
++    /// Waits (with the inlet's backoff) until no editor is at work; Err once stopped.
++    fn wait_ownable(&mut self) -> Result<(), FlowError> {
++        let mut idle = Idle::new();
++        loop {
++            let waker = idle.parks().then(|| self.thread_waker());
++            let r = match Self::poll_own(&self.seg, &self.ctl, waker.as_ref()) {
++                Poll::Ready(r) => Some(r.map(drop)),
++                Poll::Pending => None,
++            };
++            match r {
++                Some(r) => return r,
++                None => self.wait_editor(&mut idle),
++            }
++        }
++    }
++
++    /// The slow path of a push: waits for an editor (backing off like an idle pipe thread),
++    /// then for a stash to drain (D4). Returns once neither is in the way (or every queue
++    /// downstream was cancelled), without holding the segment: the push locks it again.
++    #[cold]
++    #[inline(never)]
++    fn own_push_slow(&mut self) -> Result<(), FlowError> {
++        let seg_ref = Arc::clone(&self.seg);
++        let mut idle = Idle::new();
++        loop {
++            let waker = idle.parks().then(|| self.thread_waker());
++            let mut seg = match Self::poll_own(&seg_ref, &self.ctl, waker.as_ref()) {
++                Poll::Ready(Ok(g)) => g,
++                Poll::Ready(Err(e)) => return Err(e),
++                Poll::Pending => {
++                    self.wait_editor(&mut idle);
++                    continue;
++                }
++            };
++            if !self.ctl.stashed() {
++                return Ok(());
++            }
++            // D4: no new input while a queue leaf holds a stash. Wait with the same backoff as
++            // an idle pipe thread (exponential spin, a few yields, then parking with a waker
++            // for `WaitStrategy::Block`), so a producer that outruns its consumers does not
++            // poll their cursors back to back.
++            if seg.try_drain(waker.as_ref()) || seg.cancelled() {
++                drop(seg);
++                self.check()?;
++                return Ok(());
++            }
++            // Before waiting: a parked thread also waits on the driver slot, which every editor
++            // wakes when it releases the segment. Registered while the segment is still held.
++            if let Some(w) = &waker {
++                self.ctl.driver.register(w);
++            }
++            drop(seg);
++            idle.wait(self.wait);
++        }
++    }
++
+     /// After [`poll_own`](Self::poll_own) found an editor at work: waits with the inlet's
+-    /// backoff until it is done, reading only the flags. The push window stays closed
+-    /// meanwhile, so retries never hold up the editor's handshake (which waits for a closed
+-    /// window).
++    /// backoff until it is done, reading only the flags.
+     fn wait_editor(&mut self, idle: &mut Idle) {
+         self.ctl.assert_not_editor();
+         loop {
+@@ -632,16 +659,16 @@ impl<T: Item> Inlet<T> {
+         if self.done {
+             return;
+         }
+-        if self.own_blocking().is_err() {
++        let seg_ref = Arc::clone(&self.seg);
++        let mut seg = match self.own_blocking_on(&seg_ref) {
++            Ok(g) => g,
+             // Stopped first.
+-            return self.abort_stopped(reason.clone(), FlowError::Aborted(reason));
+-        }
+-        // SAFETY: owned (see `own_blocking`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++            Err(_) => return self.abort_stopped(reason.clone(), FlowError::Aborted(reason)),
++        };
+         match catch_unwind(AssertUnwindSafe(|| seg.abort(reason.clone()))) {
+-            Ok(()) => self.report_owned(Err(FlowError::Aborted(reason))),
++            Ok(()) => self.report_owned(seg, Err(FlowError::Aborted(reason))),
+             Err(payload) => {
+-                self.panicked_owned(&*payload);
++                self.panicked_owned(seg, &*payload);
+             }
+         }
+     }
+@@ -690,16 +717,26 @@ impl<T: Item> Inlet<T> {
+     /// `Sink::start_send`); waits only while an editor holds the segment.
+     #[inline]
+     fn push_now(&mut self, block: SharedBlock<T>) -> Result<(), Closed<T>> {
+-        if let Err(reason) = self.own_blocking() {
+-            return Err(Closed {
+-                block: Some(block),
+-                reason,
+-            });
+-        }
+-        // SAFETY: owned (see `own_blocking`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++        let mut seg = loop {
++            match Self::try_own(&self.seg, &self.ctl) {
++                Ok(g) => break g,
++                Err(Own::Stopped) => {
++                    return Err(Closed {
++                        block: Some(block),
++                        reason: self.ctl.stop_error(),
++                    })
++                }
++                Err(Own::Busy) => {}
++            }
++            if let Err(reason) = self.wait_ownable() {
++                return Err(Closed {
++                    block: Some(block),
++                    reason,
++                });
++            }
++        };
+         let r = catch_unwind(AssertUnwindSafe(|| seg.push_shared(block)));
+-        self.ctl.bias.exit();
++        drop(seg);
+         match r {
+             Ok(()) => Ok(()),
+             Err(payload) => Err(Closed {
+@@ -709,31 +746,32 @@ impl<T: Item> Inlet<T> {
+         }
+     }
+ 
+-    /// A push panicked (the inlet has closed its window since): aborts the segment and reports
++    /// A push panicked (the inlet has dropped its guard since): aborts the segment and reports
+     /// the panic, or lets it take over a drain stop that took the segment in between.
+     #[cold]
+     fn panicked(&mut self, payload: &(dyn Any + Send)) -> FlowError {
+-        if self.own_blocking().is_ok() {
+-            self.panicked_owned(payload)
+-        } else {
+-            // A stop took the segment after the panicking push.
+-            let e = self.panic_error(payload);
+-            self.abort_stopped(e.clone().into_reason(), e.clone());
+-            e
+-        }
++        let seg_ref = Arc::clone(&self.seg);
++        let e = match self.own_blocking_on(&seg_ref) {
++            Ok(seg) => self.panicked_owned(seg, payload),
++            Err(_) => {
++                // A stop took the segment after the panicking push.
++                let e = self.panic_error(payload);
++                self.abort_stopped(e.clone().into_reason(), e.clone());
++                e
++            }
++        };
++        e
+     }
+ 
+-    /// [`panicked`](Self::panicked) while the inlet still owns the segment: aborts it and
++    /// [`panicked`](Self::panicked) while the inlet still holds the segment: aborts it and
+     /// reports the panic before letting go, so a stop that asked for the segment meanwhile
+     /// finds the part reported.
+     #[cold]
+-    fn panicked_owned(&mut self, payload: &(dyn Any + Send)) -> FlowError {
++    fn panicked_owned(&mut self, mut seg: SegGuard<'_, T>, payload: &(dyn Any + Send)) -> FlowError {
+         let e = self.panic_error(payload);
+-        // SAFETY: owned (this function's contract).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
+         let reason = e.clone().into_reason();
+         let _ = catch_unwind(AssertUnwindSafe(|| seg.abort(reason)));
+-        self.report_owned(Err(e.clone()));
++        self.report_owned(seg, Err(e.clone()));
+         e
+     }
+ 
+@@ -763,23 +801,19 @@ impl<T: Item> Inlet<T> {
+ 
+     /// Ready once nothing is stashed (or every queue downstream has been cancelled): `Ok`; or
+     /// with the stop's error once the segment was stopped (a stop may have dropped the stash).
+-    /// Lets go of the segment lock before reporting Pending: the caller is about to wait.
+     fn poll_drained(&mut self, waker: Option<&Waker>) -> Poll<Result<(), FlowError>> {
+-        match self.poll_own(waker) {
++        let mut seg = match Self::poll_own(&self.seg, &self.ctl, waker) {
+             Poll::Pending => return Poll::Pending,
+             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+-            Poll::Ready(Ok(())) => {}
+-        }
+-        // SAFETY: owned (see `poll_own`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++            Poll::Ready(Ok(g)) => g,
++        };
+         let drained = seg.try_drain(waker) || seg.cancelled();
+-        self.ctl.bias.exit();
++        drop(seg);
+         if drained {
+             Poll::Ready(Ok(()))
+         } else if let Some(w) = waker {
+             self.park_ready(w)
+         } else {
+-            self.ctl.bias.let_go(&*self.seg);
+             Poll::Pending
+         }
+     }
+@@ -788,12 +822,16 @@ impl<T: Item> Inlet<T> {
+         if self.done {
+             return Err(FlowError::Closed);
+         }
+-        if let Err(e) = self.own_blocking() {
+-            // A stop came first (it reports this part).
+-            self.done = true;
+-            return Err(e);
+-        }
+-        if let Some(result) = self.close_owned() {
++        let seg_ref = Arc::clone(&self.seg);
++        let seg = match self.own_blocking_on(&seg_ref) {
++            Ok(g) => g,
++            Err(e) => {
++                // A stop came first (it reports this part).
++                self.done = true;
++                return Err(e);
++            }
++        };
++        if let Some(result) = self.close_owned(seg) {
+             return result;
+         }
+         // The wait below would be for this thread's own edit (`own_blocking` checked already;
+@@ -807,36 +845,36 @@ impl<T: Item> Inlet<T> {
+     /// holds it), then [`close_owned`](Self::close_owned). `Some` once the close has ended
+     /// (with the stop's error if a stop came first: the stop reports the part then).
+     fn poll_close_start(&mut self, waker: &Waker) -> Poll<Option<Result<(), FlowError>>> {
+-        match self.poll_own(Some(waker)) {
++        let seg_ref = Arc::clone(&self.seg);
++        let r = match Self::poll_own(&seg_ref, &self.ctl, Some(waker)) {
+             Poll::Pending => Poll::Pending,
+             Poll::Ready(Err(e)) => {
+                 self.done = true;
+                 Poll::Ready(Some(Err(e)))
+             }
+-            Poll::Ready(Ok(())) => Poll::Ready(self.close_owned()),
+-        }
++            Poll::Ready(Ok(seg)) => Poll::Ready(self.close_owned(seg)),
++        };
++        r
+     }
+ 
+-    /// Runs `finish` down the tree while the inlet owns its segment. If that left nothing
++    /// Runs `finish` down the tree while the inlet holds its segment. If that left nothing
+     /// stashed (every queue is sealed behind its last block), reports the close in the same
+     /// hold and returns its result, so a stop that asks for the segment meanwhile finds the
+-    /// part reported; a `finish` that panicked fails the inlet the same way. Otherwise closes
+-    /// the push window and returns `None`: the close ends once the stash has drained
++    /// part reported; a `finish` that panicked fails the inlet the same way. Otherwise lets go
++    /// and returns `None`: the close ends once the stash has drained
+     /// ([`poll_closed`](Self::poll_closed)).
+-    fn close_owned(&mut self) -> Option<Result<(), FlowError>> {
+-        // SAFETY: owned (this function's contract).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++    fn close_owned(&mut self, mut seg: SegGuard<'_, T>) -> Option<Result<(), FlowError>> {
+         match catch_unwind(AssertUnwindSafe(|| seg.finish_stashed())) {
+             Ok(false) => {
+                 let result = self.closed_result();
+-                self.report_owned(result.clone());
++                self.report_owned(seg, result.clone());
+                 Some(result)
+             }
+             Ok(true) => {
+-                self.ctl.bias.exit();
++                drop(seg);
+                 None
+             }
+-            Err(payload) => Some(Err(self.panicked_owned(&*payload))),
++            Err(payload) => Some(Err(self.panicked_owned(seg, &*payload))),
+         }
+     }
+ 
+@@ -846,18 +884,17 @@ impl<T: Item> Inlet<T> {
+     /// then reports the part: an abort drops the stash, a drain still delivers it and closes
+     /// the queues. Lets go of the segment before reporting Pending.
+     fn poll_closed(&mut self, waker: &Waker) -> Poll<Result<(), FlowError>> {
+-        let r = match self.poll_own(Some(waker)) {
++        let seg_ref = Arc::clone(&self.seg);
++        let r = match Self::poll_own(&seg_ref, &self.ctl, Some(waker)) {
+             Poll::Pending => return Poll::Pending,
+             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+-            Poll::Ready(Ok(())) => {
+-                // SAFETY: owned (see `poll_own`).
+-                let seg = unsafe { &mut *self.seg.data_ptr() };
++            Poll::Ready(Ok(mut seg)) => {
+                 if seg.try_drain(Some(waker)) || seg.cancelled() {
+                     let result = self.closed_result();
+-                    self.report_owned(result.clone());
++                    self.report_owned(seg, result.clone());
+                     return Poll::Ready(result);
+                 }
+-                self.ctl.bias.exit();
++                drop(seg);
+                 self.park_ready(waker)
+             }
+         };
+@@ -877,17 +914,17 @@ impl<T: Item> Inlet<T> {
+     }
+ 
+     /// Reports the inlet's part with `result`, collecting its processors' states, and lets go
+-    /// of the segment. The inlet owns its segment (window open), in the same hold in which it
+-    /// ended the stream (an abort, a panic, a close once nothing is stashed): a stop that asks
+-    /// for the segment meanwhile finds the part reported, and never an ended segment whose
+-    /// end nobody reports (a drain stop would report it as a success).
++    /// of the segment (`seg`, held in the same hold in which it ended the stream: an abort, a
++    /// panic, a close once nothing is stashed): a stop that asks for the segment meanwhile
++    /// finds the part reported, and never an ended segment whose end nobody reports (a drain
++    /// stop would report it as a success).
+     ///
+     /// Once a stop has taken the segment the inlet never owns it again, and only editors
+     /// report it: an abort stop at once, a drain stop once the stashed blocks are in their
+     /// queues (or the inlet's own abort or panic, see [`abort_stopped`](Self::abort_stopped)).
+     /// So exactly one party reports, always with the states, and a drain is never cut short by
+     /// an inlet that reports first.
+-    fn report_owned(&mut self, result: Result<(), FlowError>) {
++    fn report_owned(&mut self, mut seg: SegGuard<'_, T>, result: Result<(), FlowError>) {
+         self.done = true;
+         // Owned, so not stopped: no editor has reported (they report only stopped segments).
+         if self
+@@ -895,14 +932,12 @@ impl<T: Item> Inlet<T> {
+             .reported
+             .swap(true, std::sync::atomic::Ordering::AcqRel)
+         {
+-            self.ctl.bias.let_go(&*self.seg);
++            drop(seg);
+             return;
+         }
+-        // SAFETY: owned (see `own_blocking`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
+         seg.flush();
+         let collected = catch_unwind(AssertUnwindSafe(|| seg.collect()));
+-        self.ctl.bias.let_go(&*self.seg);
++        drop(seg);
+         let states = match collected {
+             Ok((states, tree)) => {
+                 tree.release();
+@@ -1056,13 +1091,12 @@ impl Inlet<Buf> {
+     /// let go of the segment. Pending (with `waker` registered) while an editor holds the
+     /// segment; never waits.
+     fn release_blocks(&mut self, waker: Option<&Waker>) -> Poll<Result<(), FlowError>> {
+-        match self.poll_own(waker) {
++        let seg_ref = Arc::clone(&self.seg);
++        let mut seg = match Self::poll_own(&seg_ref, &self.ctl, waker) {
+             Poll::Pending => return Poll::Pending,
+             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+-            Poll::Ready(Ok(())) => {}
+-        }
+-        // SAFETY: owned (see `poll_own`).
+-        let seg = unsafe { &mut *self.seg.data_ptr() };
++            Poll::Ready(Ok(g)) => g,
++        };
+         let r = catch_unwind(AssertUnwindSafe(|| {
+             if seg.stashed() {
+                 seg.try_drain(waker);
+@@ -1070,7 +1104,7 @@ impl Inlet<Buf> {
+             seg.reclaim(waker);
+             seg.flush();
+         }));
+-        self.ctl.bias.let_go(&*self.seg);
++        drop(seg);
+         match r {
+             Ok(()) => Poll::Ready(Ok(())),
+             Err(payload) => Poll::Ready(Err(self.panicked(&*payload))),
+@@ -1150,7 +1184,6 @@ impl<T: Item> Inlet<T> {
+             name: std::mem::take(&mut self.name),
+             wait: self.wait,
+             done: false,
+-            heavy: self.heavy,
+             waker: None,
+             pool: self.pool.take(),
+             pool_wait: WaitKey::default(),
+diff --git a/src/flow/queue.rs b/src/flow/queue.rs
+index e53ea03..319941f 100644
+--- a/src/flow/queue.rs
++++ b/src/flow/queue.rs
+@@ -3210,137 +3210,5 @@ mod loom {
+             assert_eq!(drops.load(Relaxed), 4);
+         });
+     }
+-
+-    // ---- the segment lock's revocable bias (`segment::Bias`), with the real protocol code: a
+-    // SeqCst fence stands in for membarrier on both sides.
+-
+-    use crate::flow::segment::{Bias, Own, RawLock};
+-
+-    /// The segment mutex in the model: a spin lock whose protected data is a loom cell, so two
+-    /// parties touching the segment at once fail the model.
+-    struct SpinLock {
+-        locked: AtomicBool,
+-        data: SlotCell<u64>,
+-    }
+-
+-    impl SpinLock {
+-        fn new() -> Self {
+-            Self {
+-                locked: AtomicBool::new(false),
+-                data: SlotCell::new(0),
+-            }
+-        }
+-
+-        /// Adds `n` to the protected value and returns it.
+-        ///
+-        /// # Safety
+-        /// The caller owns the lock (or, for an inlet, the segment through the bias).
+-        unsafe fn add(&self, n: u64) -> u64 {
+-            // SAFETY: per this function's contract, nobody else accesses the cell.
+-            unsafe {
+-                self.data.with_mut(|d| {
+-                    *d += n;
+-                    *d
+-                })
+-            }
+-        }
+-    }
+-
+-    // SAFETY: CAS with Acquire / store with Release give mutual exclusion; no owner thread.
+-    unsafe impl RawLock for SpinLock {
+-        fn lock(&self) {
+-            while !self.try_lock() {
+-                thread::yield_now();
+-            }
+-        }
+-        fn try_lock(&self) -> bool {
+-            self.locked
+-                .compare_exchange(false, true, Acquire, Relaxed)
+-                .is_ok()
+-        }
+-        unsafe fn unlock_fair(&self) {
+-            self.locked.store(false, Release);
+-        }
+-    }
+-
+-    /// The inlet's ownership loop (`Inlet::own_blocking` without wakers): after it finds an
+-    /// editor it waits on the flags alone, with its window closed, until the editor is done.
+-    fn inlet_own(b: &Bias, l: &SpinLock) {
+-        loop {
+-            match b.try_own(false, l) {
+-                Own::Owned => return,
+-                Own::Busy => {
+-                    while b.busy() {
+-                        thread::yield_now();
+-                    }
+-                }
+-                Own::Stopped => panic!("stopped"),
+-            }
+-        }
+-    }
+-
+-    /// An inlet pushes twice (each push writes the segment inside its window) and then stays
+-    /// idle while holding the bias, which used to deadlock an editor. The editor must get the
+-    /// segment anyway, never during a push, and each must see the other's writes.
+-    #[test]
+-    fn bias_editor_takes_the_segment_from_an_idle_inlet() {
+-        model(2, || {
+-            let b = Arc::new(Bias::new());
+-            let l = Arc::new(SpinLock::new());
+-            let (bi, li) = (Arc::clone(&b), Arc::clone(&l));
+-            let inlet = thread::spawn(move || {
+-                for _ in 0..2 {
+-                    inlet_own(&bi, &li);
+-                    // SAFETY: owned: window open, lock held, no editor.
+-                    unsafe { li.add(1) };
+-                    bi.exit();
+-                }
+-            });
+-            b.editor_acquire(&*l);
+-            // SAFETY: the editor owns the lock.
+-            let seen = unsafe { l.add(100) };
+-            assert!((100..=102).contains(&seen), "{seen}");
+-            // SAFETY: acquired above.
+-            unsafe { b.editor_release(&*l) };
+-            inlet.join().unwrap();
+-            // The inlet may still hold the bias: take the segment once more to read it.
+-            b.editor_acquire(&*l);
+-            // SAFETY: as above.
+-            assert_eq!(unsafe { l.add(0) }, 102);
+-            // SAFETY: acquired above.
+-            unsafe { b.editor_release(&*l) };
+-        });
+-    }
+-
+-    /// The inlet lets go of the bias (a flush) while an editor takes it over: exactly one of
+-    /// them unlocks (a double unlock would let two parties in at once), and the inlet's next
+-    /// push takes the lock back after the editor.
+-    #[test]
+-    fn bias_let_go_races_takeover() {
+-        model(3, || {
+-            let b = Arc::new(Bias::new());
+-            let l = Arc::new(SpinLock::new());
+-            inlet_own(&b, &l);
+-            b.exit();
+-            let (be, le) = (Arc::clone(&b), Arc::clone(&l));
+-            let editor = thread::spawn(move || {
+-                be.editor_acquire(&*le);
+-                // SAFETY: the editor owns the lock.
+-                unsafe { le.add(1) };
+-                // SAFETY: acquired above.
+-                unsafe { be.editor_release(&*le) };
+-            });
+-            b.let_go(&*l);
+-            inlet_own(&b, &l);
+-            // SAFETY: owned.
+-            unsafe { l.add(10) };
+-            b.exit();
+-            editor.join().unwrap();
+-            b.editor_acquire(&*l);
+-            // SAFETY: the editor owns the lock.
+-            assert_eq!(unsafe { l.add(0) }, 11);
+-            // SAFETY: acquired above.
+-            unsafe { b.editor_release(&*l) };
+-        });
+-    }
++    // SAFE-VARIANT (inlet lock per push): the bias models are gone with the bias.
+ }
+diff --git a/src/flow/segment.rs b/src/flow/segment.rs
+index 051fb38..a7dfe2b 100644
+--- a/src/flow/segment.rs
++++ b/src/flow/segment.rs
+@@ -46,7 +46,7 @@ use parking_lot::{Mutex, MutexGuard};
+ 
+ use super::edit::{Completer, EditError};
+ use super::pipe::{is_try, panic_message};
+-use super::queue::sync::{AtomicBool, AtomicUsize};
++use super::queue::sync::AtomicUsize;
+ use super::queue::{Batch, EagerCredit, EdgeStats, PushError, Reader, Writer};
+ use super::{ByteLen, End, FlowError, Item, Reason};
+ use crate::datablock::{SharedBlock, WritableBlock};
+@@ -61,84 +61,25 @@ pub(crate) const LOCKREQ: usize = 1 << 20;
+ pub(crate) const LOCKREQ_MASK: usize = 0xff << 20;
+ /// A head operation is waiting in [`SegCtl`]'s mailbox (an async head's handback).
+ pub(crate) const HEADOP: usize = 1 << 28;
+-/// The inlet holds the segment lock as a revocable bias (whoever clears this bit with an
+-/// atomic read-modify-write owns the lock the inlet took).
+-pub(crate) const HELD: usize = 1 << 29;
+ /// The segment was stopped ([`GraphHandle::stop`](super::GraphHandle::stop)); its driver ends.
+ pub(crate) const STOPPED: usize = 1 << 30;
+ /// What breaks a driver's batch between two input blocks.
+ pub(crate) const INTERRUPT: usize = STASH_MASK | LOCKREQ_MASK | HEADOP | STOPPED;
+ 
+-/// The lock primitive under a segment, as the bias protocol uses it: parking_lot's mutex in
+-/// the crate, a spin lock in the loom model.
++/// The per-block interrupt word of a segment.
+ ///
+-/// # Safety
+-/// `lock`/`try_lock` must provide mutual exclusion with acquire semantics, and `unlock_fair`
+-/// release semantics; the lock must not be owned by a thread (it is released wherever its
+-/// owner happens to run).
+-pub(crate) unsafe trait RawLock {
+-    fn lock(&self);
+-    fn try_lock(&self) -> bool;
+-    /// # Safety
+-    /// The lock is held on the caller's behalf.
+-    unsafe fn unlock_fair(&self);
+-}
+-
+-// SAFETY: parking_lot's raw mutex has no owner thread (only its optional deadlock detector
+-// tracks holders, and would at worst list a lock released elsewhere as still held).
+-unsafe impl<X: ?Sized> RawLock for Mutex<X> {
+-    #[inline]
+-    fn lock(&self) {
+-        std::mem::forget(Mutex::lock(self));
+-    }
+-    #[inline]
+-    fn try_lock(&self) -> bool {
+-        Mutex::try_lock(self).map(std::mem::forget).is_some()
+-    }
+-    #[inline]
+-    unsafe fn unlock_fair(&self) {
+-        // SAFETY: the caller holds the lock (the guard that took it was forgotten).
+-        unsafe { self.force_unlock_fair() }
+-    }
+-}
+-
+-/// The segment lock's revocable bias and the per-block interrupt word.
+-///
+-/// An inlet keeps its segment's lock between pushes (a push then costs no locked instruction)
+-/// and marks each push with `in_push`. An editor takes the lock *from* an idle inlet, without
+-/// its help, with an asymmetric Dekker handshake:
+-///
+-/// ```text
+-///  inlet (every push)                     editor
+-///  in_push = 1        (Relaxed)           flags += LOCKREQ          (RMW)
+-///  light barrier      (compiler fence)    heavy barrier             (membarrier)
+-///  f = flags          (Relaxed)           wait until in_push == 0   (Acquire)
+-///  f == HELD ? push : slow path           clear HELD (RMW): if it was set, the inlet's lock
+-///  in_push = 0        (Release)           is now the editor's; else try_lock
+-/// ```
+-///
+-/// The heavy barrier (`membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)`, registered once per
+-/// process) runs a full barrier on every thread of the process, which pairs with the inlet's
+-/// compiler fence like two SeqCst fences: either the editor sees `in_push == 1` and waits, or
+-/// the inlet sees `LOCKREQ` and backs off before touching the segment. Where membarrier is not
+-/// available both sides use a SeqCst fence (the inlet then pays one fence per push). An inlet
+-/// that sees an editor gives the lock up (if it still holds it), waits until `LOCKREQ` is
+-/// clear, and takes the lock again. Editors never block in the lock itself on an inline
+-/// segment, so an edit made by the pushing thread itself (push, then edit) cannot deadlock.
+-///
+-/// Pipe segments use the same word: their drivers check it once per input block (the load that
+-/// also sees stashes), and an editor sets `LOCKREQ` before it blocks in `lock()`.
++/// SAFE-VARIANT (inlet lock per push): an inlet no longer keeps its segment's lock between
++/// pushes. It takes a `MutexGuard` for each push (one per window for `push_shared_batch`) and
++/// checks this word under it. Editors announce themselves (`LOCKREQ`) and then block in the
++/// lock, on inline segments as on pipe segments: the inlet never holds the lock while idle, so
++/// an edit made by the pushing thread itself cannot wait for it.
+ pub(crate) struct Bias {
+     pub(crate) flags: AtomicUsize,
+-    in_push: AtomicBool,
+ }
+ 
+-/// What [`Bias::try_own`] found.
++/// Why an inlet could not own its segment.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum Own {
+-    /// The inlet owns the segment (window open, lock held, no editor, not stopped); a stash
+-    /// may still be pending.
+-    Owned,
+     /// An editor wants or holds the segment: wait until [`Bias::busy`] is false.
+     Busy,
+     /// The segment was stopped.
+@@ -149,65 +90,6 @@ impl Bias {
+     pub(crate) fn new() -> Self {
+         Self {
+             flags: AtomicUsize::new(0),
+-            in_push: AtomicBool::new(false),
+-        }
+-    }
+-
+-    /// Inlet: opens the push window and returns the flags it saw. `flags == HELD` is the fast
+-    /// path: the inlet owns the segment and nothing is stashed.
+-    #[inline(always)]
+-    pub(crate) fn enter(&self, heavy: bool) -> usize {
+-        self.in_push.store(true, Relaxed);
+-        light_barrier(heavy);
+-        self.flags.load(Relaxed)
+-    }
+-
+-    /// Inlet: closes the push window.
+-    #[inline(always)]
+-    pub(crate) fn exit(&self) {
+-        self.in_push
+-            .store(false, std::sync::atomic::Ordering::Release);
+-    }
+-
+-    /// Inlet: gives up the bias (unlocking fairly if it still held the lock) and closes the
+-    /// window. Before waiting, at `flush`, and when an editor is seen.
+-    pub(crate) fn let_go<L: RawLock + ?Sized>(&self, lock: &L) {
+-        if self.flags.load(Relaxed) & HELD != 0
+-            && self
+-                .flags
+-                .fetch_and(!HELD, std::sync::atomic::Ordering::AcqRel)
+-                & HELD
+-                != 0
+-        {
+-            // SAFETY: clearing HELD made this inlet the owner of the lock it took.
+-            unsafe { lock.unlock_fair() };
+-        }
+-        self.exit();
+-    }
+-
+-    /// Inlet: makes the inlet the segment's owner, taking the lock if it does not hold it.
+-    /// Leaves the window open on [`Own::Owned`] and closed otherwise.
+-    pub(crate) fn try_own<L: RawLock + ?Sized>(&self, heavy: bool, lock: &L) -> Own {
+-        loop {
+-            let f = self.enter(heavy);
+-            if f & !STASH_MASK == HELD {
+-                return Own::Owned;
+-            }
+-            self.let_go(lock);
+-            let f = self.flags.load(std::sync::atomic::Ordering::Acquire);
+-            if f & STOPPED != 0 {
+-                return Own::Stopped;
+-            }
+-            if f & LOCKREQ_MASK != 0 {
+-                return Own::Busy;
+-            }
+-            if f & HELD == 0 {
+-                // No editor: the lock is free or about to be (an editor unlocks before it
+-                // clears LOCKREQ); only the inlet ever sets HELD.
+-                lock.lock();
+-                self.flags
+-                    .fetch_or(HELD, std::sync::atomic::Ordering::AcqRel);
+-            }
+         }
+     }
+ 
+@@ -217,218 +99,22 @@ impl Bias {
+         self.flags.load(std::sync::atomic::Ordering::Acquire) & LOCKREQ_MASK != 0
+     }
+ 
+-    /// Editor of an inline segment: returns owning the lock. Never blocks in the lock itself
+-    /// (the inlet may be idle while holding it, possibly on this very thread).
+-    pub(crate) fn editor_acquire<L: RawLock + ?Sized>(&self, lock: &L) {
+-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+-        let prev = self.flags.fetch_add(LOCKREQ, AcqRel);
+-        debug_assert_ne!(prev & LOCKREQ_MASK, LOCKREQ_MASK, "editor count overflow");
+-        heavy_barrier();
+-        let mut backoff = 0u32;
+-        loop {
+-            if !self.in_push.load(Acquire) {
+-                if self.flags.load(Relaxed) & HELD != 0 {
+-                    if self.flags.fetch_and(!HELD, AcqRel) & HELD != 0 {
+-                        // Took over the lock the inlet holds; its last push happened-before
+-                        // (the Acquire load of `in_push` above).
+-                        return;
+-                    }
+-                } else if lock.try_lock() {
+-                    return;
+-                }
+-            }
+-            snooze(&mut backoff);
+-        }
+-    }
+-
+-    /// Editor of a pipe segment: announces itself (the driver hands the lock over at its next
+-    /// block) and blocks in the lock.
+-    pub(crate) fn editor_lock<L: RawLock + ?Sized>(&self, lock: &L) {
++    /// Editor: announces itself (the driver hands the lock over at its next block, an inlet
++    /// backs off at its next push); the caller then blocks in the lock.
++    pub(crate) fn editor_announce(&self) {
+         let prev = self
+             .flags
+             .fetch_add(LOCKREQ, std::sync::atomic::Ordering::AcqRel);
+         debug_assert_ne!(prev & LOCKREQ_MASK, LOCKREQ_MASK, "editor count overflow");
+-        lock.lock();
+     }
+ 
+-    /// Editor: releases the lock taken by [`editor_acquire`](Self::editor_acquire) or
+-    /// [`editor_lock`](Self::editor_lock).
+-    ///
+-    /// # Safety
+-    /// The caller owns the lock through one of those.
+-    pub(crate) unsafe fn editor_release<L: RawLock + ?Sized>(&self, lock: &L) {
+-        // SAFETY: per this function's contract.
+-        unsafe { lock.unlock_fair() };
++    /// Editor: done, after it released the lock.
++    pub(crate) fn editor_done(&self) {
+         self.flags
+             .fetch_sub(LOCKREQ, std::sync::atomic::Ordering::Release);
+     }
+ }
+ 
+-/// The inlet's side of the asymmetric Dekker handshake (see [`Bias`]).
+-#[inline(always)]
+-fn light_barrier(heavy: bool) {
+-    #[cfg(not(loom))]
+-    {
+-        if heavy {
+-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+-        } else {
+-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+-        }
+-    }
+-    #[cfg(loom)]
+-    {
+-        let _ = heavy;
+-        super::queue::sync::fence(std::sync::atomic::Ordering::SeqCst);
+-    }
+-}
+-
+-/// The editor's side: a full barrier on every thread of the process (or a SeqCst fence where
+-/// the inlets use one too).
+-fn heavy_barrier() {
+-    #[cfg(not(loom))]
+-    {
+-        if !membarrier::barrier() {
+-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+-        }
+-    }
+-    #[cfg(loom)]
+-    super::queue::sync::fence(std::sync::atomic::Ordering::SeqCst);
+-}
+-
+-/// Whether inlets may use a compiler fence (the editors' barrier is membarrier). Registers
+-/// the process for expedited private membarriers on first use.
+-pub(crate) fn heavy_barrier_available() -> bool {
+-    #[cfg(not(loom))]
+-    {
+-        membarrier::available()
+-    }
+-    #[cfg(loom)]
+-    {
+-        false
+-    }
+-}
+-
+-/// An editor's backoff while it waits for an inlet to leave its push window.
+-fn snooze(step: &mut u32) {
+-    #[cfg(loom)]
+-    {
+-        let _ = step;
+-        loom::thread::yield_now();
+-    }
+-    #[cfg(not(loom))]
+-    {
+-        if *step < 7 {
+-            for _ in 0..1u32 << *step {
+-                std::hint::spin_loop();
+-            }
+-        } else if *step < 12 {
+-            std::thread::yield_now();
+-        } else {
+-            std::thread::sleep(std::time::Duration::from_micros(20));
+-        }
+-        *step = step.saturating_add(1);
+-    }
+-}
+-
+-/// `membarrier(2)` with `MEMBARRIER_CMD_PRIVATE_EXPEDITED`, through libc's `syscall` (std links
+-/// libc on Linux; no extra dependency). Elsewhere: unavailable, so both sides fence.
+-#[cfg(not(loom))]
+-mod membarrier {
+-    use std::sync::OnceLock;
+-
+-    #[cfg(all(
+-        target_os = "linux",
+-        any(
+-            target_arch = "x86_64",
+-            target_arch = "aarch64",
+-            target_arch = "riscv64"
+-        )
+-    ))]
+-    mod sys {
+-        use std::ffi::c_long;
+-
+-        #[cfg(target_arch = "x86_64")]
+-        const SYS_MEMBARRIER: c_long = 324;
+-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+-        const SYS_MEMBARRIER: c_long = 283;
+-
+-        extern "C" {
+-            fn syscall(num: c_long, ...) -> c_long;
+-        }
+-
+-        pub(super) const QUERY: c_long = 0;
+-        pub(super) const PRIVATE_EXPEDITED: c_long = 1 << 3;
+-        pub(super) const REGISTER_PRIVATE_EXPEDITED: c_long = 1 << 4;
+-
+-        pub(super) fn call(cmd: c_long) -> c_long {
+-            // SAFETY: membarrier(cmd, flags = 0, cpu_id = 0) takes no pointers; an unknown or
+-            // unsupported command returns an error code.
+-            unsafe { syscall(SYS_MEMBARRIER, cmd, 0 as c_long, 0 as c_long) }
+-        }
+-    }
+-
+-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+-
+-    pub(super) fn available() -> bool {
+-        // Miri cannot run the syscall; it checks the portable path, where both sides fence.
+-        if cfg!(miri) {
+-            return false;
+-        }
+-        *AVAILABLE.get_or_init(|| {
+-            #[cfg(all(
+-                target_os = "linux",
+-                any(
+-                    target_arch = "x86_64",
+-                    target_arch = "aarch64",
+-                    target_arch = "riscv64"
+-                )
+-            ))]
+-            {
+-                let cmds = sys::call(sys::QUERY);
+-                cmds >= 0
+-                    && cmds & sys::PRIVATE_EXPEDITED != 0
+-                    && sys::call(sys::REGISTER_PRIVATE_EXPEDITED) == 0
+-            }
+-            #[cfg(not(all(
+-                target_os = "linux",
+-                any(
+-                    target_arch = "x86_64",
+-                    target_arch = "aarch64",
+-                    target_arch = "riscv64"
+-                )
+-            )))]
+-            {
+-                false
+-            }
+-        })
+-    }
+-
+-    /// Runs the heavy barrier; false if it is unavailable (then the inlets fence themselves).
+-    pub(super) fn barrier() -> bool {
+-        if !available() {
+-            return false;
+-        }
+-        #[cfg(all(
+-            target_os = "linux",
+-            any(
+-                target_arch = "x86_64",
+-                target_arch = "aarch64",
+-                target_arch = "riscv64"
+-            )
+-        ))]
+-        {
+-            // Registered: the command cannot fail, and inlets rely on it (they only use a
+-            // compiler fence), so a failure must not go unnoticed.
+-            let r = sys::call(sys::PRIVATE_EXPEDITED);
+-            assert_eq!(
+-                r, 0,
+-                "membarrier(PRIVATE_EXPEDITED) failed after registration"
+-            );
+-        }
+-        true
+-    }
+-}
+-
+ // ===================================================================================== control
+ 
+ /// Per-segment state shared by its stages, its driver and its editors. Aligned so that the
+@@ -2246,19 +1932,21 @@ impl<T: Item> SegOps for Segment<T> {
+ 
+ /// The editor's hold on a segment lock; releases it (fairly) and wakes the driver when
+ /// dropped, also when the edit panics.
+-struct EditLock<'a> {
+-    lock: &'a dyn RawLock,
++struct EditLock<'a, T> {
++    guard: Option<MutexGuard<'a, Segment<T>>>,
+     ctl: &'a SegCtl,
+ }
+ 
+-impl Drop for EditLock<'_> {
++impl<T> Drop for EditLock<'_, T> {
+     fn drop(&mut self) {
+         self.ctl.editing.store(false, Relaxed);
+         if self.ctl.inline {
+             *self.ctl.editor_thread.lock() = None;
+         }
+-        // SAFETY: built only after `editor_acquire`/`editor_lock` returned.
+-        unsafe { self.ctl.bias.editor_release(self.lock) };
++        if let Some(guard) = self.guard.take() {
++            MutexGuard::unlock_fair(guard);
++        }
++        self.ctl.bias.editor_done();
+         self.ctl.driver.wake();
+         // A stop may have set `STOPPED`; nothing else these futures wait for changes under the
+         // lock, so they may get a spurious wake (they recheck).
+@@ -2283,17 +1971,19 @@ impl<T: Item> AnySeg for Mutex<Segment<T>> {
+         let _orphan = OrphanCheck(ctl);
+         // One editor at a time per segment.
+         let _serial = ctl.editors.lock();
++        // SAFE-VARIANT: inline segments too: announce, then block in the lock (the inlet never
++        // holds it while idle).
++        ctl.bias.editor_announce();
++        let guard = self.lock();
+         if ctl.inline {
+-            ctl.bias.editor_acquire(self);
+             *ctl.editor_thread.lock() = Some(std::thread::current().id());
+-        } else {
+-            ctl.bias.editor_lock(self);
+         }
+         ctl.editing.store(true, Relaxed);
+-        let _lock = EditLock { lock: self, ctl };
+-        // SAFETY: the lock is held on this thread's behalf until `_lock` drops, and nothing
+-        // else reaches the segment without it.
+-        let seg = unsafe { &mut *self.data_ptr() };
++        let mut lock = EditLock {
++            guard: Some(guard),
++            ctl,
++        };
++        let seg: &mut Segment<T> = lock.guard.as_mut().expect("held");
+         f(seg);
+     }
+ 

@@ -1,0 +1,242 @@
+diff --git a/src/flow/queue.rs b/src/flow/queue.rs
+index e53ea03..0614446 100644
+--- a/src/flow/queue.rs
++++ b/src/flow/queue.rs
+@@ -214,28 +214,22 @@ pub(crate) mod sync {
+         }
+     }
+ 
+-    pub(super) struct SlotCell<T>(std::cell::UnsafeCell<T>);
+-    impl<T> SlotCell<T> {
+-        pub(super) fn new(value: T) -> Self {
+-            Self(std::cell::UnsafeCell::new(value))
+-        }
+-        /// # Safety
+-        /// No write to this cell may be in progress or happen while `f` runs.
+-        #[inline]
+-        pub(super) unsafe fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+-            f(&*self.0.get())
+-        }
+-        /// # Safety
+-        /// No other access to this cell may be in progress or happen while `f` runs.
+-        #[inline]
+-        pub(super) unsafe fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+-            f(&mut *self.0.get())
+-        }
+-        /// # Safety
+-        /// No write to this cell may happen while the returned reference lives.
+-        #[inline]
+-        pub(super) unsafe fn get(&self) -> &T {
+-            &*self.0.get()
++    /// SAFE-VARIANT (ring slots, hybrid): an item lives in one of two places. The producer
++    /// writes it into `atom` when it sees exactly one live subscriber and owned delivery on:
++    /// only that subscriber can read the item (later joiners start after it), and it takes it
++    /// with one swap. Otherwise into `lock`, read in place under a read lock. The producer
++    /// remembers which (`Writer::in_atom`); a reader tries the likely place first. The cursor
++    /// protocol still decides who may touch a slot; the cells only make each access safe Rust.
++    pub(super) struct SlotCell<B> {
++        pub(super) atom: crossbeam_utils::atomic::AtomicCell<Option<B>>,
++        pub(super) lock: parking_lot::RwLock<Option<B>>,
++    }
++    impl<B> SlotCell<B> {
++        pub(super) fn new() -> Self {
++            Self {
++                atom: crossbeam_utils::atomic::AtomicCell::new(None),
++                lock: parking_lot::RwLock::new(None),
++            }
+         }
+     }
+ }
+@@ -574,7 +568,7 @@ struct StatsCell {
+ }
+ 
+ /// One ring slot: the block it holds, if any, on a cache line of its own.
+-type Slot<T> = CachePadded<SlotCell<Option<SharedBlock<T>>>>;
++type Slot<T> = CachePadded<SlotCell<SharedBlock<T>>>;
+ 
+ struct Shared<T> {
+     slots: Box<[Slot<T>]>,
+@@ -603,11 +597,7 @@ struct Shared<T> {
+     handoff: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+ }
+ 
+-// SAFETY: blocks are moved in by the producer (`SharedBlock<T>: Send` for `T: Send + Sync`) and
+-// read through `&SharedBlock<T>` by several subscriber threads at once (`Sync`). Slot access
+-// follows the protocol in the module docs.
+-unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+-unsafe impl<T: Send + Sync> Send for Shared<T> {}
++// SAFE-VARIANT: `Shared` is Send and Sync by its fields.
+ 
+ impl<T> Shared<T> {
+     #[inline]
+@@ -827,7 +817,7 @@ fn make_queue<T>(
+     let total = subscribers + cfg.spare_subscribers;
+     let shared = Arc::new(Shared {
+         slots: (0..capacity)
+-            .map(|_| CachePadded::new(SlotCell::new(None)))
++            .map(|_| CachePadded::new(SlotCell::new()))
+             .collect(),
+         mask: capacity - 1,
+         release_mask: RELEASE_EVERY.min(capacity / 2) - 1,
+@@ -873,6 +863,7 @@ fn make_queue<T>(
+         min_cursor: 0,
+         reclaimed: 0,
+         cum: vec![0; capacity].into_boxed_slice(),
++        in_atom: vec![false; capacity].into_boxed_slice(),
+         total: 0,
+         limit,
+         cfg_limit: limit,
+@@ -932,6 +923,8 @@ pub(crate) struct Writer<T> {
+     reclaimed: usize,
+     /// `cum[s & mask]` = bytes pushed before item `s` (producer-private).
+     cum: Box<[u64]>,
++    /// SAFE-VARIANT: `in_atom[s & mask]`: item `s` went into the slot's `atom` (producer-private).
++    in_atom: Box<[bool]>,
+     /// Bytes pushed so far.
+     total: u64,
+     /// Block limit; 0 once sealed or cancelled, which routes every push to the slow path.
+@@ -1067,15 +1060,38 @@ impl<T> Writer<T> {
+         // join later start at or after `next`. `&mut self` makes this the only writer.
+         // Below `reclaimed` the old item was dropped or taken, so its slot is empty and is
+         // written without reading it (the subscriber that took it may still hold the line).
+-        unsafe {
+-            self.shared.slots[seq & mask].with_mut(|s| {
+-                if seq.wrapping_sub(mask + 1) < self.reclaimed || seq <= mask {
+-                    std::ptr::write(s, Some(block))
++        {
++            let i = seq & mask;
++            let slot = &self.shared.slots[i];
++            let known_empty = seq.wrapping_sub(mask + 1) < self.reclaimed || seq <= mask;
++            let to_atom = self.shared.owned_delivery && self.shared.live.load(Relaxed) == 1;
++            if to_atom {
++                let old = slot.atom.swap(Some(block));
++                if known_empty {
++                    // Known empty: no old value to drop (it is `None`).
++                    std::mem::forget(old);
+                 } else {
+-                    *s = Some(block)
++                    drop(old);
++                    if !self.in_atom[i] {
++                        *slot.lock.write() = None;
++                    }
+                 }
+-            })
+-        };
++            } else {
++                {
++                    let mut s = slot.lock.write();
++                    let old = std::mem::replace(&mut *s, Some(block));
++                    if known_empty {
++                        std::mem::forget(old);
++                    } else {
++                        drop(old);
++                    }
++                }
++                if !known_empty && self.in_atom[i] {
++                    drop(slot.atom.take());
++                }
++            }
++            self.in_atom[i] = to_atom;
++        }
+         self.cum[seq & mask] = self.total;
+         self.total += bytes;
+         self.next = seq + 1;
+@@ -1197,7 +1213,7 @@ impl<T> Writer<T> {
+             // `cancelled` is set. A slot the last subscriber took its block from holds `None`.
+             // Items below `reclaimed` were dropped or overwritten already; `&mut self` makes
+             // this the only writer.
+-            unsafe { self.shared.slots[self.reclaimed & self.shared.mask].with_mut(|s| *s = None) };
++            self.empty_slot(self.reclaimed & self.shared.mask);
+             self.reclaimed += 1;
+         }
+     }
+@@ -1219,7 +1235,7 @@ impl<T> Writer<T> {
+             // SAFETY: every live subscriber is past this item (Acquire loads above), the same
+             // condition that allows overwriting its slot. Items below `next - capacity` were
+             // already overwritten, and `reclaimed` never points below them.
+-            unsafe { self.shared.slots[self.reclaimed & self.shared.mask].with_mut(|s| *s = None) };
++            self.empty_slot(self.reclaimed & self.shared.mask);
+             self.reclaimed += 1;
+         }
+         // The rest, `[taken_from, min)`, was taken by the only subscriber: its slots are empty
+@@ -1227,6 +1243,17 @@ impl<T> Writer<T> {
+         self.reclaimed = self.reclaimed.max(min);
+     }
+ 
++    /// SAFE-VARIANT: drops the item in slot `i` from wherever the producer put it.
++    #[inline]
++    fn empty_slot(&mut self, i: usize) {
++        let slot = &self.shared.slots[i];
++        if self.in_atom[i] {
++            drop(slot.atom.take());
++        } else {
++            *slot.lock.write() = None;
++        }
++    }
++
+     fn disarm(&mut self) {
+         self.armed = false;
+         self.shared.producer.waiting.store(false, Relaxed);
+@@ -1679,7 +1706,11 @@ impl<T> Reader<T> {
+                 // will not touch it until our cursor passes `next`. We are the only live
+                 // subscriber and later joiners start after `published` (module docs), so nobody
+                 // else reads this slot.
+-                match unsafe { slot.with_mut(|s| s.take()) } {
++                let taken = match slot.atom.take() {
++                    Some(block) => Some(block),
++                    None => slot.lock.write().take(),
++                };
++                match taken {
+                     Some(block) => f(Input::owned(block)),
+                     // Unreachable by the protocol (each item is taken once); skip rather than
+                     // assume.
+@@ -1691,7 +1722,22 @@ impl<T> Reader<T> {
+             } else {
+                 // SAFETY: `next < published` (Acquire), so the slot is written, and the producer
+                 // will not overwrite or empty it until our cursor moves past `next`.
+-                unsafe { slot.read(|s| f(Input::borrowed(s.as_ref().unwrap_unchecked()))) }
++                let s = slot.lock.read();
++                match s.as_ref() {
++                    Some(block) => f(Input::borrowed(block)),
++                    None => {
++                        drop(s);
++                        // Written while this was the only subscriber (a tap joined since):
++                        // nobody else can read it, so take it.
++                        match slot.atom.take() {
++                            Some(block) => f(Input::owned(block)),
++                            None => {
++                                debug_assert!(false, "flow queue: read an empty slot");
++                                ControlFlow::Continue(())
++                            }
++                        }
++                    }
++                }
+             };
+             self.next += 1;
+             if flow.is_break() {
+@@ -1799,7 +1845,10 @@ impl<T> Reader<T> {
+         if owned {
+             // SAFETY: as in `try_batch` (owned branch). The returned value is owned, so the slot
+             // is not borrowed afterwards; `advance` must still be called to move the cursor.
+-            let block = unsafe { slot.with_mut(|s| s.take()) };
++            let block = match slot.atom.take() {
++                Some(block) => Some(block),
++                None => slot.lock.write().take(),
++            };
+             // A block taken earlier and not yet advanced past (the caller dropped the input)
+             // would leave None here; treat it as a protocol error.
+             Input::owned(block.expect("flow queue: item() called twice without advance()"))
+@@ -1807,8 +1856,11 @@ impl<T> Reader<T> {
+             // SAFETY: `next < published` (Acquire), and the cursor stays at or below `next`
+             // while the returned borrow of `self` lives (only `&mut self` methods move it), so
+             // the producer neither overwrites nor empties this slot meanwhile.
+-            let block = unsafe { slot.get() };
+-            Input::borrowed(block.as_ref().expect("flow queue: item() on an empty slot"))
++            // SAFE-VARIANT: a guard cannot outlive this call, so the block is cloned (an `Arc`
++            // increment) and handed over by value.
++            let block = slot.lock.read().clone();
++            let block = block.or_else(|| slot.atom.take());
++            Input::owned(block.expect("flow queue: item() on an empty slot"))
+         }
+     }
+ 

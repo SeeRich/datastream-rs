@@ -1,0 +1,727 @@
+diff --git a/src/flow/pool.rs b/src/flow/pool.rs
+index aa684a8..b20233c 100644
+--- a/src/flow/pool.rs
++++ b/src/flow/pool.rs
+@@ -201,7 +201,7 @@ use std::future::Future;
+ use std::ops::{Deref, DerefMut};
+ use std::pin::Pin;
+ use std::ptr::NonNull;
+-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
++use std::sync::atomic::Ordering::Relaxed;
+ use std::task::{Context, Poll, Waker};
+ 
+ use crossbeam_utils::CachePadded;
+@@ -210,33 +210,24 @@ use super::pipe::{is_try, Idle, ThreadWake};
+ use super::ByteLen;
+ use crate::{WaitStrategy, WritableBlock};
+ 
+-use self::sync::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Backoff, Mutex};
++use self::sync::{AtomicU64, Mutex};
++use std::sync::Arc;
+ 
+ /// Synchronization primitives, swapped for loom's under `--cfg loom`.
+ #[cfg(not(loom))]
+ mod sync {
+-    pub(super) use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
++    pub(super) use std::sync::atomic::AtomicU64;
+ 
+     pub(super) struct Mutex<T>(parking_lot::Mutex<T>);
+     impl<T> Mutex<T> {
+         pub(super) fn new(value: T) -> Self {
+             Self(parking_lot::Mutex::new(value))
+         }
++        #[inline]
+         pub(super) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+             f(&mut self.0.lock())
+         }
+     }
+-
+-    /// Spin, then yield, while another allocator holds the allocator lock.
+-    pub(super) struct Backoff(crossbeam_utils::Backoff);
+-    impl Backoff {
+-        pub(super) fn new() -> Self {
+-            Self(crossbeam_utils::Backoff::new())
+-        }
+-        pub(super) fn snooze(&self) {
+-            self.0.snooze()
+-        }
+-    }
+ }
+ 
+ #[cfg(loom)]
+@@ -420,7 +411,8 @@ pub struct Buf {
+     len: usize,
+     cap: usize,
+     /// The pool this block returns to, or `None` for heap memory (freed on drop).
+-    home: Option<NonNull<Shared>>,
++    /// SAFE-VARIANT: an `Arc`, so the block keeps its pool alive.
++    home: Option<Arc<Shared>>,
+     /// The block's index in its pool.
+     index: u32,
+ }
+@@ -498,9 +490,7 @@ impl Buf {
+     /// `None` for heap blocks and host pools.
+     #[inline]
+     pub fn dma_addr(&self) -> Option<u64> {
+-        let home = self.home?;
+-        // SAFETY: a pool lives until its last outstanding block returns, and this one has not.
+-        unsafe { home.as_ref() }.blocks[self.index as usize].dma_addr
++        self.home.as_ref()?.blocks[self.index as usize].dma_addr
+     }
+ 
+     /// True if the block returns to a pool when dropped (false for heap blocks and clones).
+@@ -593,9 +583,9 @@ impl Clone for Buf {
+ impl Drop for Buf {
+     #[inline]
+     fn drop(&mut self) {
+-        match self.home {
+-            // SAFETY: the pool is alive (this block is out) and this `Buf` owns block `index`.
+-            Some(home) => unsafe { Shared::release(home, self.index) },
++        match self.home.take() {
++            // The `Arc` drops after the block is back.
++            Some(home) => home.release(self.index),
+             None if self.cap > 0 => {
+                 // SAFETY: heap blocks come from `heap_alloc(cap)`, which used this layout.
+                 unsafe { alloc::dealloc(self.ptr.as_ptr(), heap_layout(self.cap)) }
+@@ -655,60 +645,6 @@ impl fmt::Debug for Buf {
+ 
+ // ===================================================================================== the shared pool
+ 
+-/// No block: the top of an empty free list, and the end of the `next` chain.
+-const NIL: u32 = u32::MAX;
+-const TOP_MASK: u64 = 0xFFFF_FFFF;
+-const COUNT_ONE: u64 = 1 << 32;
+-const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
+-/// A waiter is registered in `Shared::waiters` and needs a wake when a block returns.
+-const WAITING: u64 = 1 << 62;
+-/// Every `BlockPool` handle has been dropped.
+-const CLOSED: u64 = 1 << 63;
+-
+-/// The free-list word: top index, free count and the two flags (layout in the module docs).
+-#[derive(Clone, Copy, PartialEq, Eq)]
+-struct Word(u64);
+-
+-impl Word {
+-    fn new(top: u32, count: usize) -> Self {
+-        Word(top as u64 | (count as u64) << 32)
+-    }
+-
+-    #[inline]
+-    fn top(self) -> u32 {
+-        self.0 as u32
+-    }
+-
+-    #[inline]
+-    fn count(self) -> usize {
+-        ((self.0 >> 32) & COUNT_MASK) as usize
+-    }
+-
+-    #[inline]
+-    fn waiting(self) -> bool {
+-        self.0 & WAITING != 0
+-    }
+-
+-    #[inline]
+-    fn closed(self) -> bool {
+-        self.0 & CLOSED != 0
+-    }
+-
+-    /// `index` pushed on top. The count cannot overflow into the flags: a block can only be
+-    /// pushed after it was popped, so the count is below the capacity, which is at most
+-    /// `MAX_BLOCKS`.
+-    #[inline]
+-    fn pushed(self, index: u32) -> Self {
+-        Word(((self.0 & !TOP_MASK) + COUNT_ONE) | index as u64)
+-    }
+-
+-    /// The top popped, `next` (the old top's link) on top.
+-    #[inline]
+-    fn popped(self, next: u32) -> Self {
+-        Word(((self.0 & !TOP_MASK) - COUNT_ONE) | next as u64)
+-    }
+-}
+-
+ /// Where the blocks' memory came from, for freeing it.
+ enum Backing {
+     /// One allocation for every block ([`BlockPool::new`]).
+@@ -717,89 +653,36 @@ enum Backing {
+     PerBlock(Box<dyn BlockAlloc>),
+ }
+ 
+-/// The allocator side: only allocators touch this cache line.
+-struct AllocSide {
+-    /// The allocator lock: makes the free list single-consumer (see the module docs).
+-    locked: AtomicBool,
+-    /// Successful allocations. Written only under the lock (a load and a store, no RMW).
+-    allocated: AtomicU64,
+-    /// Fewest free blocks right after an allocation. Written only under the lock.
+-    min_available: AtomicUsize,
++/// SAFE-VARIANT (pool): the free list, its statistics and its waiters, all under one mutex.
++struct FreeList {
++    /// Free block indices, a LIFO stack (the warmest block on top).
++    stack: Vec<u32>,
++    /// Successful allocations.
++    allocated: u64,
++    /// Fewest free blocks right after an allocation.
++    min_available: usize,
++    /// Allocators waiting for a block.
++    waiters: Waiters,
+ }
+ 
+-/// Holds the allocator lock.
+-struct AllocGuard<'a>(&'a AllocSide);
+-
+-impl AllocSide {
+-    /// Takes the lock: one compare-and-swap when it is free. (A CAS rather than a swap, so a
+-    /// failed attempt does not write the line while another allocator holds it.)
++impl FreeList {
++    /// Pops the top block, counting the allocation.
+     #[inline]
+-    fn lock(&self) -> AllocGuard<'_> {
+-        if self
+-            .locked
+-            .compare_exchange(false, true, Acquire, Relaxed)
+-            .is_err()
+-        {
+-            self.lock_contended();
+-        }
+-        AllocGuard(self)
+-    }
+-
+-    /// Another allocator holds the lock for a few instructions: spin, then yield, reading until
+-    /// it looks free before trying again.
+-    #[cold]
+-    fn lock_contended(&self) {
+-        let backoff = Backoff::new();
+-        loop {
+-            while self.locked.load(Relaxed) {
+-                backoff.snooze();
+-            }
+-            if self
+-                .locked
+-                .compare_exchange(false, true, Acquire, Relaxed)
+-                .is_ok()
+-            {
+-                return;
+-            }
++    fn pop(&mut self) -> Option<u32> {
++        let index = self.stack.pop()?;
++        self.allocated += 1;
++        if self.stack.len() < self.min_available {
++            self.min_available = self.stack.len();
+         }
++        Some(index)
+     }
+ }
+ 
+-impl AllocGuard<'_> {
+-    /// Counts an allocation that left `available` blocks free.
+-    #[inline]
+-    fn record(&self, available: usize) {
+-        let side = self.0;
+-        side.allocated
+-            .store(side.allocated.load(Relaxed) + 1, Relaxed);
+-        if available < side.min_available.load(Relaxed) {
+-            side.min_available.store(available, Relaxed);
+-        }
+-    }
+-}
+-
+-impl Drop for AllocGuard<'_> {
+-    #[inline]
+-    fn drop(&mut self) {
+-        self.0.locked.store(false, Release);
+-    }
+-}
+-
+-/// Rarely touched state, kept off the hot lines.
+-struct Cold {
+-    /// Live `BlockPool` handles.
+-    handles: AtomicUsize,
+-    /// Allocators waiting for a block (see the waiter protocol in the module docs).
+-    waiters: Mutex<Waiters>,
+-    /// Allocation requests that found the pool empty (see [`PoolStats::waits`]).
+-    waits: AtomicU64,
+-}
+-
+ /// The waiter list. A waiter that keeps state between polls (an [`Alloc`] future,
+ /// `alloc_blocking`, an inlet) holds a [`WaitKey`] to one entry and updates that entry when it
+ /// is polled again, so the list holds at most one entry per such waiter whatever wakers its
+ /// task passes. The stateless [`BlockPool::poll_alloc`] adds unkeyed entries, deduplicated
+-/// only by `Waker::will_wake`. A freer that clears `WAITING` drains every entry.
++/// only by `Waker::will_wake`. A freer that finds waiters drains every entry.
+ ///
+ /// An unkeyed registration is skipped only for an equal *unkeyed* entry. Only a freer's drain
+ /// removes those, and it wakes them. A keyed entry may leave without a wake (its waiter forgets
+@@ -861,32 +744,26 @@ impl Drop for Registration<'_> {
+     }
+ }
+ 
+-/// One pool: its blocks, its free list and its waiters. Heap-allocated once and freed by
+-/// whoever makes it "closed with every block home" (see the safety argument).
++/// One pool: its blocks, its free list and its waiters. SAFE-VARIANT: shared through an `Arc`
++/// (every `BlockPool` handle and every outstanding `Buf` holds one), freed by the last.
+ struct Shared {
+-    /// The free-list word, written by freers and the popper.
+-    head: CachePadded<AtomicU64>,
+-    alloc: CachePadded<AllocSide>,
++    /// The free list, its statistics and its waiters.
++    free: CachePadded<Mutex<FreeList>>,
+     /// Read-only after construction.
+     blocks: Box<[RawMem]>,
+-    /// `next[i]`: the block below block `i` in the free list. Written only by the owner of
+-    /// block `i` before it pushes it, and read only by the popper after an Acquire load of a
+-    /// word with `i` on top, so the accesses never race and Relaxed suffices. Atomic (Relaxed
+-    /// accesses are plain moves) only so that the free list needs no `unsafe`.
+-    next: Box<[AtomicU32]>,
+     block_bytes: usize,
+     kind: MemKind,
+     backing: Backing,
+-    cold: CachePadded<Cold>,
+-    /// Under loom: a tracked cell per block standing in for its memory, so that the models
+-    /// check the happens-before edge from a block's last holder to its next owner.
+-    #[cfg(loom)]
+-    track: Box<[::loom::cell::UnsafeCell<u64>]>,
++    /// Allocation requests that found the pool empty (see [`PoolStats::waits`]).
++    waits: CachePadded<AtomicU64>,
+ }
+ 
+-/// Most `BlockPool` handles at once; beyond it, aborts (as `Arc` does), since a wrapped count
+-/// would close the pool under live handles.
+-const MAX_HANDLES: usize = isize::MAX as usize;
++// SAFETY: `blocks` and `backing` only describe memory (raw pointers); the block memory is
++// reached only through `Buf`s, which own their blocks exclusively. (SAFE-VARIANT: the byte
++// views stay raw; this variant measures the home pointer and the free list.)
++unsafe impl Send for Shared {}
++// SAFETY: as above; every field written after construction is behind the mutex or atomic.
++unsafe impl Sync for Shared {}
+ 
+ impl Shared {
+     /// Builds the shared state over `blocks` (already zeroed) and returns its first handle.
+@@ -898,33 +775,21 @@ impl Shared {
+     ) -> BlockPool {
+         let count = blocks.len();
+         // Every block starts free, lowest index on top.
+-        let next = (0..count)
+-            .map(|i| AtomicU32::new(if i + 1 < count { (i + 1) as u32 } else { NIL }))
+-            .collect();
+-        let shared = Box::new(Shared {
+-            head: CachePadded::new(AtomicU64::new(Word::new(0, count).0)),
+-            alloc: CachePadded::new(AllocSide {
+-                locked: AtomicBool::new(false),
+-                allocated: AtomicU64::new(0),
+-                min_available: AtomicUsize::new(count),
+-            }),
+-            #[cfg(loom)]
+-            track: (0..count)
+-                .map(|_| ::loom::cell::UnsafeCell::new(0))
+-                .collect(),
+-            blocks,
+-            next,
+-            block_bytes,
+-            kind,
+-            backing,
+-            cold: CachePadded::new(Cold {
+-                handles: AtomicUsize::new(1),
+-                waiters: Mutex::new(Waiters::default()),
+-                waits: AtomicU64::new(0),
+-            }),
+-        });
++        let stack = (0..count as u32).rev().collect();
+         BlockPool {
+-            shared: NonNull::from(Box::leak(shared)),
++            shared: Arc::new(Shared {
++                free: CachePadded::new(Mutex::new(FreeList {
++                    stack,
++                    allocated: 0,
++                    min_available: count,
++                    waiters: Waiters::default(),
++                })),
++                blocks,
++                block_bytes,
++                kind,
++                backing,
++                waits: CachePadded::new(AtomicU64::new(0)),
++            }),
+         }
+     }
+ 
+@@ -933,108 +798,28 @@ impl Shared {
+         self.blocks.len()
+     }
+ 
+-    /// Pops the top block: its index and the free count it left. One popper at a time (the
+-    /// guard proves the lock is held), so no version tag is needed (module docs).
+-    #[inline]
+-    fn pop(&self, _guard: &AllocGuard<'_>) -> Option<(u32, usize)> {
+-        let mut w = Word(self.head.load(Acquire));
+-        loop {
+-            let top = w.top();
+-            if top == NIL {
+-                return None;
+-            }
+-            let next = self.next[top as usize].load(Relaxed);
+-            match self
+-                .head
+-                .compare_exchange_weak(w.0, w.popped(next).0, Acquire, Acquire)
+-            {
+-                Ok(_) => return Some((top, w.count() - 1)),
+-                Err(now) => w = Word(now),
+-            }
+-        }
+-    }
+-
+-    /// Returns block `index` to the free list, wakes the waiters it finds, and frees the pool if
+-    /// that was the last block of a closed pool.
+-    ///
+-    /// # Safety
+-    ///
+-    /// `home` points at a live pool and the caller owns its block `index` (popped, not yet
+-    /// released); the caller does not use the block afterwards.
++    /// Returns block `index` to the free list and wakes every waiter (drained under the lock,
++    /// woken after it).
+     #[inline]
+-    unsafe fn release(home: NonNull<Shared>, index: u32) {
+-        // SAFETY: the pool lives while this block is out, which it is until the push below.
+-        let sh = unsafe { home.as_ref() };
+-        // Read before the push: afterwards another party may free the pool.
+-        let capacity = sh.capacity();
+-        #[cfg(loom)]
+-        sh.touch(index);
+-        let mut woken = Vec::new();
+-        let mut w = Word(sh.head.load(Relaxed));
+-        let now = loop {
+-            if w.waiting() {
+-                w = sh.take_waiters(w, &mut woken);
+-                continue;
+-            }
+-            sh.next[index as usize].store(w.top(), Relaxed);
+-            let new = w.pushed(index);
+-            // Release: our (and, through `Arc`, every earlier holder's) accesses to the block
+-            // and the `next` link happen-before the next pop of it.
+-            match sh.head.compare_exchange_weak(w.0, new.0, Release, Relaxed) {
+-                Ok(_) => break new,
+-                Err(seen) => w = Word(seen),
+-            }
+-        };
+-        if now.closed() && now.count() == capacity {
+-            // SAFETY: our push made the pool closed with every block home: nobody else can
+-            // reach it any more, and nobody else saw this transition.
+-            unsafe { Shared::free(home) };
+-        }
+-        // The wakers were moved out of the pool, so this is fine even if it is gone.
+-        for waker in woken {
+-            waker.wake();
+-        }
+-    }
+-
+-    /// Clears `WAITING` in `w` (without pushing) and moves the registered wakers into `woken`.
+-    /// The caller's block is still out, which keeps the pool alive meanwhile. Returns the word
+-    /// to retry the push with.
+-    #[cold]
+-    fn take_waiters(&self, w: Word, woken: &mut Vec<Waker>) -> Word {
+-        let cleared = Word(w.0 & !WAITING);
+-        // Relaxed: the waiter list's mutex orders the drain after every registration that
+-        // could have seen this WAITING (the waiter protocol in the module docs).
+-        match self.head.compare_exchange(w.0, cleared.0, Relaxed, Relaxed) {
+-            Ok(_) => {
+-                self.cold
+-                    .waiters
+-                    .with(|ws| woken.extend(ws.list.drain(..).map(|(_, w)| w)));
+-                cleared
++    fn release(&self, index: u32) {
++        let woken = self.free.with(|fl| {
++            fl.stack.push(index);
++            if fl.waiters.list.is_empty() {
++                None
++            } else {
++                Some(std::mem::take(&mut fl.waiters.list))
+             }
+-            Err(seen) => Word(seen),
++        });
++        if let Some(list) = woken {
++            wake_all(list);
+         }
+     }
++}
+ 
+-    /// Frees the pool and its memory.
+-    ///
+-    /// # Safety
+-    ///
+-    /// The caller made the transition to "closed with every block home" (so it alone may free
+-    /// the pool, and nothing else will touch it).
+-    #[cold]
+-    unsafe fn free(home: NonNull<Shared>) {
+-        // Pairs with the handles' Release decrements and the freers' Release pushes (their
+-        // release sequences reach the RMW that got us here), as in `Arc::drop`.
+-        fence(Acquire);
+-        // SAFETY: `home` came from `Box::leak` in `create`; the caller is the only party left.
+-        drop(unsafe { Box::from_raw(home.as_ptr()) });
+-    }
+-
+-    /// Under loom: records an access to block `index`'s memory.
+-    #[cfg(loom)]
+-    fn touch(&self, index: u32) {
+-        // SAFETY: loom checks that this access is ordered after every earlier one.
+-        self.track[index as usize].with_mut(|p| unsafe { *p += 1 });
++#[cold]
++fn wake_all(list: Vec<(u64, Waker)>) {
++    for (_, waker) in list {
++        waker.wake();
+     }
+ }
+ 
+@@ -1043,7 +828,7 @@ impl Drop for Shared {
+         match &self.backing {
+             Backing::Slab { base, layout } => {
+                 // SAFETY: the slab came from `alloc::alloc(layout)` in `BlockPool::new`, and no
+-                // block of it is in use any more.
++                // block of it is in use any more (every `Buf` holds an `Arc` to this).
+                 unsafe { alloc::dealloc(base.as_ptr(), *layout) }
+             }
+             Backing::PerBlock(allocator) => {
+@@ -1063,16 +848,11 @@ impl Drop for Shared {
+ ///
+ /// Cloning a pool clones a handle (the blocks are shared). See the [module docs](self) for the
+ /// memory layout, the waiting protocol, the costs, and how inlets and devices use a pool.
++#[derive(Clone)]
+ pub struct BlockPool {
+-    shared: NonNull<Shared>,
++    shared: Arc<Shared>,
+ }
+ 
+-// SAFETY: every field of `Shared` that is written after construction is atomic or behind a
+-// mutex; the block memory is reached only through `Buf`s, which own their blocks exclusively.
+-unsafe impl Send for BlockPool {}
+-// SAFETY: as above; every `&self` method synchronizes through those atomics and locks.
+-unsafe impl Sync for BlockPool {}
+-
+ impl BlockPool {
+     /// A pool of `count` zeroed blocks of `block_bytes` bytes of host memory, in one 4 KiB-aligned
+     /// allocation (each block 128-byte aligned; page aligned when `block_bytes` is a multiple of
+@@ -1183,9 +963,7 @@ impl BlockPool {
+ 
+     #[inline]
+     fn shared(&self) -> &Shared {
+-        // SAFETY: a handle keeps the pool alive: it is freed only after the last handle's drop
+-        // has set CLOSED.
+-        unsafe { self.shared.as_ref() }
++        &self.shared
+     }
+ 
+     /// A free block, full length, or `None` if every block is out. Never waits. (Counts in
+@@ -1260,7 +1038,7 @@ impl BlockPool {
+     /// Free blocks right now.
+     #[inline]
+     pub fn available(&self) -> usize {
+-        Word(self.shared().head.load(Relaxed)).count()
++        self.shared().free.with(|fl| fl.stack.len())
+     }
+ 
+     /// Blocks in the pool.
+@@ -1282,27 +1060,26 @@ impl BlockPool {
+ 
+     /// True if both handles are to the same pool.
+     pub fn ptr_eq(&self, other: &BlockPool) -> bool {
+-        self.shared == other.shared
++        Arc::ptr_eq(&self.shared, &other.shared)
+     }
+ 
+     /// The pool's identity: equal for handles to the same pool (see [`ptr_eq`](Self::ptr_eq)),
+     /// while any of them lives.
+     pub(crate) fn id(&self) -> usize {
+-        self.shared.as_ptr() as usize
++        Arc::as_ptr(&self.shared) as usize
+     }
+ 
+-    /// What the pool has done so far. Allocations are held off while it is read, so the counts
+-    /// agree with each other.
++    /// What the pool has done so far, read in one hold of its lock.
+     pub fn stats(&self) -> PoolStats {
+         let sh = self.shared();
+-        let (free, allocated, min_available) = {
+-            let _guard = sh.alloc.lock();
++        let (free, allocated, min_available, waiting) = sh.free.with(|fl| {
+             (
+-                Word(sh.head.load(Acquire)).count(),
+-                sh.alloc.allocated.load(Relaxed),
+-                sh.alloc.min_available.load(Relaxed),
++                fl.stack.len(),
++                fl.allocated,
++                fl.min_available,
++                fl.waiters.list.len(),
+             )
+-        };
++        });
+         let outstanding = (sh.capacity() - free) as u64;
+         PoolStats {
+             capacity: sh.capacity(),
+@@ -1310,41 +1087,37 @@ impl BlockPool {
+             available: free,
+             allocated,
+             returned: allocated - outstanding,
+-            waits: sh.cold.waits.load(Relaxed),
++            waits: sh.waits.load(Relaxed),
+             min_available,
+-            waiting: sh.cold.waiters.with(|ws| ws.list.len()),
++            waiting,
+         }
+     }
+ 
+-    /// Pops a block without counting a wait (for callers that count their own, like an inlet
+-    /// that tries before it flushes and waits).
++    /// A `Buf` for block `index`, just popped.
+     #[inline]
+-    pub(crate) fn try_take(&self) -> Option<WritableBlock<Buf>> {
++    fn block(&self, index: u32) -> WritableBlock<Buf> {
+         let sh = self.shared();
+-        // Do not take the lock for an empty pool: waiters that spin must not hammer it.
+-        if Word(sh.head.load(Relaxed)).count() == 0 {
+-            return None;
+-        }
+-        let (index, _) = {
+-            let guard = sh.alloc.lock();
+-            let (index, available) = sh.pop(&guard)?;
+-            guard.record(available);
+-            (index, available)
+-        };
+-        #[cfg(loom)]
+-        sh.touch(index);
+-        Some(WritableBlock::new(Buf {
++        WritableBlock::new(Buf {
+             ptr: sh.blocks[index as usize].ptr,
+             len: sh.block_bytes,
+             cap: sh.block_bytes,
+-            home: Some(self.shared),
++            home: Some(Arc::clone(&self.shared)),
+             index,
+-        }))
++        })
++    }
++
++    /// Pops a block without counting a wait (for callers that count their own, like an inlet
++    /// that tries before it flushes and waits).
++    #[inline]
++    pub(crate) fn try_take(&self) -> Option<WritableBlock<Buf>> {
++        let index = self.shared().free.with(|fl| fl.pop())?;
++        Some(self.block(index))
+     }
+ 
+     /// [`poll_alloc`](Self::poll_alloc) without counting a wait. With the heads' try context it
+     /// registers nothing. With `key` it registers (or updates) that waiter's entry; without,
+-    /// an unkeyed one (see [`Waiters`]).
++    /// an unkeyed one (see [`Waiters`]). Registering and rechecking happen under the free
++    /// list's lock, which every free takes too: no lost wakeup.
+     pub(crate) fn poll_take(
+         &self,
+         cx: &mut Context<'_>,
+@@ -1356,40 +1129,20 @@ impl BlockPool {
+         if is_try(cx) {
+             return Poll::Pending;
+         }
+-        let sh = self.shared();
+-        // Register first, then publish WAITING (or see it published), then recheck: see the
+-        // waiter protocol in the module docs.
+-        sh.cold
+-            .waiters
+-            .with(|ws| ws.register(key.as_deref_mut(), cx.waker()));
+-        let mut w = Word(sh.head.load(Relaxed));
+-        loop {
+-            if w.count() > 0 {
+-                // A block came back meanwhile. A keyed waiter takes its entry back; an unkeyed
+-                // one stays (at worst a spurious wake). Elsewhere a keyed waiter can hold a
+-                // block with its entry still listed only briefly: once it has set or seen
+-                // `WAITING`, a freer clears that before the next push and drains after this
+-                // registration, though another freer may push (and the waiter take that block)
+-                // between the clear and the drain. The drain, or the waiter's drop, removes it.
+-                if let Some(block) = self.try_take() {
+-                    if let Some(key) = key {
+-                        self.forget(key);
+-                    }
+-                    return Poll::Ready(block);
++        let index = self.shared().free.with(|fl| {
++            if let Some(index) = fl.pop() {
++                // A block came back meanwhile: a keyed waiter takes its entry back.
++                if let Some(k) = key.as_deref_mut().and_then(|k| k.0.take()) {
++                    fl.waiters.list.retain(|(e, _)| *e != k);
+                 }
+-                w = Word(sh.head.load(Relaxed));
+-                continue;
+-            }
+-            if w.waiting() {
+-                return Poll::Pending;
+-            }
+-            match sh
+-                .head
+-                .compare_exchange_weak(w.0, w.0 | WAITING, Relaxed, Relaxed)
+-            {
+-                Ok(_) => return Poll::Pending,
+-                Err(seen) => w = Word(seen),
++                return Some(index);
+             }
++            fl.waiters.register(key.as_deref_mut(), cx.waker());
++            None
++        });
++        match index {
++            Some(index) => Poll::Ready(self.block(index)),
++            None => Poll::Pending,
+         }
+     }
+ 
+@@ -1405,15 +1158,14 @@ impl BlockPool {
+     #[cold]
+     fn forget_entry(&self, k: u64) {
+         self.shared()
+-            .cold
+-            .waiters
+-            .with(|ws| ws.list.retain(|(e, _)| *e != k));
++            .free
++            .with(|fl| fl.waiters.list.retain(|(e, _)| *e != k));
+     }
+ 
+     /// Counts an allocation request that found the pool empty.
+     #[cold]
+     pub(crate) fn note_wait(&self) {
+-        self.shared().cold.waits.fetch_add(1, Relaxed);
++        self.shared().waits.fetch_add(1, Relaxed);
+     }
+ }
+ 
+@@ -1426,36 +1178,6 @@ fn check_geometry(count: usize, block_bytes: usize) {
+     assert!(block_bytes > 0, "BlockPool: blocks need at least one byte");
+ }
+ 
+-impl Clone for BlockPool {
+-    fn clone(&self) -> Self {
+-        let old = self.shared().cold.handles.fetch_add(1, Relaxed);
+-        if old >= MAX_HANDLES {
+-            std::process::abort();
+-        }
+-        BlockPool {
+-            shared: self.shared,
+-        }
+-    }
+-}
+-
+-impl Drop for BlockPool {
+-    fn drop(&mut self) {
+-        let sh = self.shared();
+-        // As `Arc`: Release so this handle's use happens-before the close, Acquire for the last.
+-        if sh.cold.handles.fetch_sub(1, Release) != 1 {
+-            return;
+-        }
+-        fence(Acquire);
+-        let capacity = sh.capacity();
+-        // After this, touch the pool only if every block is home (then nobody else can).
+-        let before = Word(sh.head.fetch_or(CLOSED, AcqRel));
+-        if before.count() == capacity {
+-            // SAFETY: our fetch_or made the pool closed with every block home.
+-            unsafe { Shared::free(self.shared) };
+-        }
+-    }
+-}
+-
+ impl fmt::Debug for BlockPool {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("BlockPool")

@@ -1,0 +1,146 @@
+diff --git a/src/flow/queue.rs b/src/flow/queue.rs
+index e53ea03..a9f0e3a 100644
+--- a/src/flow/queue.rs
++++ b/src/flow/queue.rs
+@@ -214,28 +214,21 @@ pub(crate) mod sync {
+         }
+     }
+ 
+-    pub(super) struct SlotCell<T>(std::cell::UnsafeCell<T>);
++    /// SAFE-VARIANT (ring slots, RwLock): a slot is a `parking_lot::RwLock`. The cursor
++    /// protocol still decides who may touch a slot; the lock only makes each access safe Rust
++    /// (it is never contended unless the protocol is broken).
++    pub(super) struct SlotCell<T>(parking_lot::RwLock<T>);
+     impl<T> SlotCell<T> {
+         pub(super) fn new(value: T) -> Self {
+-            Self(std::cell::UnsafeCell::new(value))
++            Self(parking_lot::RwLock::new(value))
+         }
+-        /// # Safety
+-        /// No write to this cell may be in progress or happen while `f` runs.
+-        #[inline]
+-        pub(super) unsafe fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+-            f(&*self.0.get())
+-        }
+-        /// # Safety
+-        /// No other access to this cell may be in progress or happen while `f` runs.
+         #[inline]
+-        pub(super) unsafe fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+-            f(&mut *self.0.get())
++        pub(super) fn read(&self) -> parking_lot::RwLockReadGuard<'_, T> {
++            self.0.read()
+         }
+-        /// # Safety
+-        /// No write to this cell may happen while the returned reference lives.
+         #[inline]
+-        pub(super) unsafe fn get(&self) -> &T {
+-            &*self.0.get()
++        pub(super) fn write(&self) -> parking_lot::RwLockWriteGuard<'_, T> {
++            self.0.write()
+         }
+     }
+ }
+@@ -603,11 +596,7 @@ struct Shared<T> {
+     handoff: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+ }
+ 
+-// SAFETY: blocks are moved in by the producer (`SharedBlock<T>: Send` for `T: Send + Sync`) and
+-// read through `&SharedBlock<T>` by several subscriber threads at once (`Sync`). Slot access
+-// follows the protocol in the module docs.
+-unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+-unsafe impl<T: Send + Sync> Send for Shared<T> {}
++// SAFE-VARIANT: `Shared` is Send and Sync by its fields.
+ 
+ impl<T> Shared<T> {
+     #[inline]
+@@ -1067,15 +1056,15 @@ impl<T> Writer<T> {
+         // join later start at or after `next`. `&mut self` makes this the only writer.
+         // Below `reclaimed` the old item was dropped or taken, so its slot is empty and is
+         // written without reading it (the subscriber that took it may still hold the line).
+-        unsafe {
+-            self.shared.slots[seq & mask].with_mut(|s| {
+-                if seq.wrapping_sub(mask + 1) < self.reclaimed || seq <= mask {
+-                    std::ptr::write(s, Some(block))
+-                } else {
+-                    *s = Some(block)
+-                }
+-            })
+-        };
++        {
++            let mut s = self.shared.slots[seq & mask].write();
++            if seq.wrapping_sub(mask + 1) < self.reclaimed || seq <= mask {
++                // Known empty: write without dropping the old value (it is `None`).
++                std::mem::forget(std::mem::replace(&mut *s, Some(block)));
++            } else {
++                *s = Some(block);
++            }
++        }
+         self.cum[seq & mask] = self.total;
+         self.total += bytes;
+         self.next = seq + 1;
+@@ -1197,7 +1186,7 @@ impl<T> Writer<T> {
+             // `cancelled` is set. A slot the last subscriber took its block from holds `None`.
+             // Items below `reclaimed` were dropped or overwritten already; `&mut self` makes
+             // this the only writer.
+-            unsafe { self.shared.slots[self.reclaimed & self.shared.mask].with_mut(|s| *s = None) };
++            *self.shared.slots[self.reclaimed & self.shared.mask].write() = None;
+             self.reclaimed += 1;
+         }
+     }
+@@ -1219,7 +1208,7 @@ impl<T> Writer<T> {
+             // SAFETY: every live subscriber is past this item (Acquire loads above), the same
+             // condition that allows overwriting its slot. Items below `next - capacity` were
+             // already overwritten, and `reclaimed` never points below them.
+-            unsafe { self.shared.slots[self.reclaimed & self.shared.mask].with_mut(|s| *s = None) };
++            *self.shared.slots[self.reclaimed & self.shared.mask].write() = None;
+             self.reclaimed += 1;
+         }
+         // The rest, `[taken_from, min)`, was taken by the only subscriber: its slots are empty
+@@ -1679,7 +1668,8 @@ impl<T> Reader<T> {
+                 // will not touch it until our cursor passes `next`. We are the only live
+                 // subscriber and later joiners start after `published` (module docs), so nobody
+                 // else reads this slot.
+-                match unsafe { slot.with_mut(|s| s.take()) } {
++                let taken = slot.write().take();
++                match taken {
+                     Some(block) => f(Input::owned(block)),
+                     // Unreachable by the protocol (each item is taken once); skip rather than
+                     // assume.
+@@ -1691,7 +1681,14 @@ impl<T> Reader<T> {
+             } else {
+                 // SAFETY: `next < published` (Acquire), so the slot is written, and the producer
+                 // will not overwrite or empty it until our cursor moves past `next`.
+-                unsafe { slot.read(|s| f(Input::borrowed(s.as_ref().unwrap_unchecked()))) }
++                let s = slot.read();
++                match s.as_ref() {
++                    Some(block) => f(Input::borrowed(block)),
++                    None => {
++                        debug_assert!(false, "flow queue: read an empty slot");
++                        ControlFlow::Continue(())
++                    }
++                }
+             };
+             self.next += 1;
+             if flow.is_break() {
+@@ -1799,7 +1796,7 @@ impl<T> Reader<T> {
+         if owned {
+             // SAFETY: as in `try_batch` (owned branch). The returned value is owned, so the slot
+             // is not borrowed afterwards; `advance` must still be called to move the cursor.
+-            let block = unsafe { slot.with_mut(|s| s.take()) };
++            let block = slot.write().take();
+             // A block taken earlier and not yet advanced past (the caller dropped the input)
+             // would leave None here; treat it as a protocol error.
+             Input::owned(block.expect("flow queue: item() called twice without advance()"))
+@@ -1807,8 +1804,10 @@ impl<T> Reader<T> {
+             // SAFETY: `next < published` (Acquire), and the cursor stays at or below `next`
+             // while the returned borrow of `self` lives (only `&mut self` methods move it), so
+             // the producer neither overwrites nor empties this slot meanwhile.
+-            let block = unsafe { slot.get() };
+-            Input::borrowed(block.as_ref().expect("flow queue: item() on an empty slot"))
++            // SAFE-VARIANT: a guard cannot outlive this call, so the block is cloned (an `Arc`
++            // increment) and handed over by value.
++            let block = slot.read().clone();
++            Input::owned(block.expect("flow queue: item() on an empty slot"))
+         }
+     }
+ 
