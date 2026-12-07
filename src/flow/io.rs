@@ -15,7 +15,7 @@ use super::device::{Device, DeviceStats};
 use super::edit::{GraphCore, GraphHandle};
 use super::graph::{AsyncRef, DeviceRef, EdgeRef, InletRef, NodeRef, OutletRef, QueueRef};
 use super::pipe::{block_on_poll, panic_message, Completion, Idle, ThreadWake};
-use super::pool::{BlockPool, Buf};
+use super::pool::{BlockPool, Buf, Registration, WaitKey};
 use super::queue::{Batch, EdgeStats, Reader};
 use super::segment::{
     heavy_barrier_available, release_grave, AnySeg, AsyncProcessor, Own, SegCtl, SegRef, HELD,
@@ -114,6 +114,9 @@ pub struct Inlet<T: Item> {
     waker: Option<(std::thread::ThreadId, Waker)>,
     /// The pool of an inlet built by `Graph::inlet_with_pool`.
     pool: Option<BlockPool>,
+    /// The inlet's entry in its pool's waiter list (so a task that polls `poll_alloc` with a
+    /// new waker each time still holds one), forgotten when the inlet drops.
+    pool_wait: WaitKey,
     /// `Sink::poll_close` ran `finish`, which left a stash (it is polled until that drains).
     #[cfg_attr(not(feature = "futures"), allow(dead_code))]
     close_started: bool,
@@ -137,6 +140,7 @@ impl<T: Item> Inlet<T> {
             heavy: heavy_barrier_available(),
             waker: None,
             pool,
+            pool_wait: WaitKey::default(),
             close_started: false,
         }
     }
@@ -966,6 +970,9 @@ impl Inlet<Buf> {
             return Ok(block);
         }
         pool.note_wait();
+        // This call's entry in the pool (the inlet's, if a `poll_alloc` left one), removed
+        // whichever way the call ends.
+        let mut entry = Registration::new(&pool, std::mem::take(&mut self.pool_wait));
         let mut idle = Idle::new();
         loop {
             self.check()?;
@@ -980,7 +987,7 @@ impl Inlet<Buf> {
             // departure wakes the waker registered with the queues).
             self.check()?;
             let ready = match &waker {
-                Some(w) => pool.poll_take(&mut Context::from_waker(w)),
+                Some(w) => pool.poll_take(&mut Context::from_waker(w), Some(&mut entry.key)),
                 None => pool.try_take().map_or(Poll::Pending, Poll::Ready),
             };
             if let Poll::Ready(block) = ready {
@@ -999,6 +1006,11 @@ impl Inlet<Buf> {
     /// one may be free (as [`alloc_blocking`](Self::alloc_blocking) prepares before it
     /// waits). Errors once the stream has ended.
     ///
+    /// The inlet keeps one registration in its pool, updated when it is polled again with
+    /// another waker. One left when the caller stops polling lasts until a returning block
+    /// wakes it or the inlet drops ([`alloc_async`](Self::alloc_async) removes it when its
+    /// future is dropped).
+    ///
     /// Panics if the inlet has no pool.
     pub fn poll_alloc(
         &mut self,
@@ -1014,7 +1026,7 @@ impl Inlet<Buf> {
         }
         // Releasing may have found the stream cancelled (its last consumer left).
         self.check()?;
-        match pool.poll_take(cx) {
+        match pool.poll_take(cx, Some(&mut self.pool_wait)) {
             Poll::Ready(block) => Poll::Ready(Ok(block)),
             Poll::Pending => {
                 pool.note_wait();
@@ -1030,11 +1042,13 @@ impl Inlet<Buf> {
     }
 
     /// A free block from the inlet's pool, awaiting one while every block is out (see
-    /// [`poll_alloc`](Self::poll_alloc)).
+    /// [`poll_alloc`](Self::poll_alloc)). The future removes the inlet's registration in the
+    /// pool when it is dropped, also before it completes (a `select!` or a timeout).
     ///
     /// Panics if the inlet has no pool.
     pub async fn alloc_async(&mut self) -> Result<WritableBlock<Buf>, FlowError> {
-        std::future::poll_fn(|cx| self.poll_alloc(cx)).await
+        let wait = AllocWait(self);
+        std::future::poll_fn(|cx| wait.0.poll_alloc(cx)).await
     }
 
     /// Before waiting for the pool: flush, drop passed blocks from in-place queue slots, push
@@ -1064,6 +1078,19 @@ impl Inlet<Buf> {
     }
 }
 
+/// [`Inlet::alloc_async`]'s hold on its inlet: removes the inlet's registration in its pool
+/// when the future ends or is dropped.
+struct AllocWait<'a>(&'a mut Inlet<Buf>);
+
+impl Drop for AllocWait<'_> {
+    fn drop(&mut self) {
+        let inlet = &mut *self.0;
+        if let Some(pool) = &inlet.pool {
+            pool.forget(&mut inlet.pool_wait);
+        }
+    }
+}
+
 /// An inlet whose block type is erased, as [`RunningGraph`] keeps the untaken ones.
 pub(crate) trait ErasedInlet: Send {
     /// Ends the stream with an abort (see [`Inlet::abort`]).
@@ -1082,6 +1109,9 @@ impl<T: Item> ErasedInlet for Inlet<T> {
 
 impl<T: Item> Drop for Inlet<T> {
     fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            pool.forget(&mut self.pool_wait);
+        }
         if self.done {
             return;
         }
@@ -1123,6 +1153,7 @@ impl<T: Item> Inlet<T> {
             heavy: self.heavy,
             waker: None,
             pool: self.pool.take(),
+            pool_wait: WaitKey::default(),
             close_started: self.close_started,
         };
         self.ctl.adopt_orphan(
@@ -1395,6 +1426,7 @@ impl IntoFuture for RunningGraph {
         self.release_endpoints();
         WaitGraph {
             completion: Arc::clone(&self.completion),
+            key: None,
         }
     }
 }
@@ -1402,16 +1434,25 @@ impl IntoFuture for RunningGraph {
 /// The future of a running graph's end (`running_graph.await`).
 pub struct WaitGraph {
     completion: Arc<Completion>,
+    /// This future's entry among the completion's waiters.
+    key: Option<u64>,
 }
 
 impl Future for WaitGraph {
     type Output = Result<Report, FlowError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.completion.poll_done(cx) {
-            Poll::Ready(()) => Poll::Ready(Report::from_completion(&self.completion)),
+        let this = self.get_mut();
+        match this.completion.poll_done(cx, &mut this.key) {
+            Poll::Ready(()) => Poll::Ready(Report::from_completion(&this.completion)),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+impl Drop for WaitGraph {
+    fn drop(&mut self) {
+        self.completion.forget(&mut self.key);
     }
 }
 

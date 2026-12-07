@@ -616,13 +616,18 @@ impl<R: 'static> IntoFuture for Edit<R> {
     type IntoFuture = EditFuture<R>;
 
     fn into_future(self) -> EditFuture<R> {
-        EditFuture { edit: self }
+        EditFuture {
+            edit: self,
+            key: None,
+        }
     }
 }
 
 /// The future of an [`Edit`] (`edit.await`).
 pub struct EditFuture<R> {
     edit: Edit<R>,
+    /// For a stop: this future's entry among the graph completion's waiters.
+    key: Option<u64>,
 }
 
 // The value is only ever moved out whole, never pinned in place.
@@ -651,13 +656,18 @@ impl<R: 'static> Future for EditFuture<R> {
                 // A drain stop: push the stopped inlets' stashes without blocking the task. Any
                 // inlet task parked on those queues was woken by the stop (it now sees the
                 // stop), so the queues' producer slots may take this task's waker.
-                if !drive_drain_once(drain, completion, Some(cx.waker())) {
-                    // Another driver (a helper thread, another waiter) may take those slots
-                    // and finish the drain: the graph's end wakes this task then.
-                    let _ = completion.poll_done(cx);
-                    return Poll::Pending;
-                }
-                match completion.poll_done(cx) {
+                drive_drain_once(drain, completion, Some(cx.waker()));
+                #[cfg(all(test, not(loom)))]
+                hooks::after_drain_try();
+                // With stashes left, the full queues wake this task when room appears, unless
+                // another driver (a helper thread, another waiter) has taken their producer
+                // slots since. That driver is then the one woken, and the graph's end wakes this
+                // task through its entry once that driver has finished the drain (if it gives
+                // up first, see `GraphHandle::stop`). It may also have ended the graph since
+                // this task's try, before the entry was registered: the end is checked either
+                // way. Once the graph has ended every stopped segment has reported, so
+                // `wait_until` finds the drain list done and returns at once.
+                match completion.poll_done(cx, &mut this.key) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(()) => Poll::Ready(this.edit.wait_until(None)),
                 }
@@ -675,6 +685,34 @@ impl<R> Drop for Edit<R> {
         } = &self.inner
         {
             drain_in_background(drain, completion);
+        }
+    }
+}
+
+impl<R> Drop for EditFuture<R> {
+    fn drop(&mut self) {
+        if let Inner::Graph { completion, .. } = &self.edit.inner {
+            completion.forget(&mut self.key);
+        }
+    }
+}
+
+/// Tests only: a hook between a drain stop future's try at the drain and its check for the
+/// graph's end, where another driver may end the graph.
+#[cfg(all(test, not(loom)))]
+pub(crate) mod hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub(crate) static AFTER_DRAIN_TRY: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_drain_try() {
+        let hook = AFTER_DRAIN_TRY.with(|h| h.borrow_mut().take());
+        if let Some(mut f) = hook {
+            f();
+            AFTER_DRAIN_TRY.with(|h| *h.borrow_mut() = Some(f));
         }
     }
 }
@@ -2149,6 +2187,15 @@ impl GraphHandle {
     /// `handle.stop(Stop::Drain).await` is fine inside a task, also on a current-thread
     /// runtime. Producers waiting on an inlet of the graph (tasks and threads, for room, a
     /// stash or a pool block) are woken by the stop and get its error.
+    ///
+    /// The waiters of a graph's drain stops share the full queues' producer slots: each try at
+    /// the drain takes them over, so room wakes only the waiter that tried last, and that
+    /// waiter pushes the stashes for all of them. A thread in [`Edit::wait`] keeps trying
+    /// (it parks for at most 10 ms between tries), and so does the helper thread. But if the
+    /// last waiter is an edit that stopped waiting while it is still alive (its
+    /// [`Edit::wait_timeout`] expired, or its task stopped polling it), a task awaiting another
+    /// drain stop of the graph waits until that edit is waited again or dropped (dropping it
+    /// hands the drain to the helper thread).
     ///
     /// After a drain stop an inlet's calls fail with [`FlowError::Closed`], also a `close`
     /// that was waiting for its stash (the stop still delivers those blocks, then closes the

@@ -1556,7 +1556,11 @@ struct CompletionInner {
     taps: Vec<(u64, Arc<TapCell>)>,
     /// Device stages, by device node.
     devices: Vec<(u64, Arc<DeviceCell>)>,
-    wakers: Vec<Waker>,
+    /// Tasks waiting for the end, by key: each waiter (`WaitGraph`, `EditFuture`) holds one
+    /// entry, updated when it is polled again with another waker, and forgets it when dropped.
+    wakers: Vec<(u64, Waker)>,
+    /// The last key handed out.
+    last_key: u64,
     /// Pipes that finished since the topology last looked (`take_finished_pipes`), by id.
     finished_pipes: Vec<u64>,
 }
@@ -1581,6 +1585,7 @@ impl Completion {
                 taps: Vec::new(),
                 devices: Vec::new(),
                 wakers: Vec::new(),
+                last_key: 0,
                 finished_pipes: Vec::new(),
             }),
             cond: Condvar::new(),
@@ -1632,7 +1637,7 @@ impl Completion {
             std::mem::take(&mut inner.wakers)
         };
         self.cond.notify_all();
-        for w in wakers {
+        for (_, w) in wakers {
             w.wake();
         }
     }
@@ -1675,15 +1680,42 @@ impl Completion {
         true
     }
 
-    pub(crate) fn poll_done(&self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Ready once the graph finished; otherwise registers `cx`'s waker in `key`'s entry
+    /// (assigned on first use), replacing the waker it held. Each waiter keeps its own key, so
+    /// polling it with a new waker each time (as some executors and combinators do) never adds
+    /// entries. Only the end drains the list, and every poll after it is Ready.
+    pub(crate) fn poll_done(&self, cx: &mut Context<'_>, key: &mut Option<u64>) -> Poll<()> {
         let mut inner = self.inner.lock();
         if inner.remaining == 0 {
             return Poll::Ready(());
         }
-        if !inner.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            inner.wakers.push(cx.waker().clone());
+        let inner = &mut *inner;
+        if let Some(k) = *key {
+            if let Some((_, w)) = inner.wakers.iter_mut().find(|(e, _)| *e == k) {
+                if !w.will_wake(cx.waker()) {
+                    w.clone_from(cx.waker());
+                }
+                return Poll::Pending;
+            }
         }
+        inner.last_key += 1;
+        *key = Some(inner.last_key);
+        inner.wakers.push((inner.last_key, cx.waker().clone()));
         Poll::Pending
+    }
+
+    /// Removes `key`'s entry, if the end has not drained it already (a waiter dropped before
+    /// the graph finished).
+    pub(crate) fn forget(&self, key: &mut Option<u64>) {
+        if let Some(k) = key.take() {
+            self.inner.lock().wakers.retain(|(e, _)| *e != k);
+        }
+    }
+
+    /// Tests only: the entries among the waiters.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_waiters(&self) -> usize {
+        self.inner.lock().wakers.len()
     }
 
     /// The graph's result: the most significant error (a panic or processor error over an

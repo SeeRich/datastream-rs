@@ -4,6 +4,7 @@
 //! frees, alignment, custom allocators, and pooled blocks travelling through a graph.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
@@ -585,6 +586,260 @@ fn every_registered_waiter_is_woken() {
     for c in &counts {
         assert_eq!(c.0.load(SeqCst), 1);
     }
+}
+
+/// Counts into a shared counter. Each waker built by [`new_waker`] is distinct (`will_wake` is
+/// false between them), like the new waker some executors and combinators pass on every poll.
+struct NewWake(Arc<AtomicUsize>);
+impl Wake for NewWake {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, SeqCst);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+fn new_waker(wakes: &Arc<AtomicUsize>) -> Waker {
+    Waker::from(Arc::new(NewWake(Arc::clone(wakes))))
+}
+
+fn counters(n: usize) -> Vec<Arc<AtomicUsize>> {
+    (0..n).map(|_| Arc::new(AtomicUsize::new(0))).collect()
+}
+
+fn loads(counters: &[Arc<AtomicUsize>]) -> Vec<usize> {
+    counters.iter().map(|c| c.load(SeqCst)).collect()
+}
+
+/// `n` zeros with a 1 last: only the last of `n` wakers was woken, once.
+fn last_once(n: usize) -> Vec<usize> {
+    let mut v = vec![0; n];
+    v[n - 1] = 1;
+    v
+}
+
+/// An `Alloc` future polled with a new waker each time keeps one registration, and a free
+/// wakes only the waker it was last polled with. Before, each poll added an entry (they
+/// failed `will_wake` against each other) and the free woke them all.
+#[test]
+fn an_alloc_future_polled_with_new_wakers_keeps_one_registration() {
+    let pool = BlockPool::new(1, 64);
+    let held = pool.try_alloc().unwrap();
+    let wakes = counters(20);
+    let mut alloc = std::pin::pin!(pool.alloc_async());
+    for c in &wakes {
+        let w = new_waker(c);
+        assert!(alloc
+            .as_mut()
+            .poll(&mut Context::from_waker(&w))
+            .is_pending());
+        assert_eq!(pool.stats().waiting, 1, "one registration per future");
+    }
+    assert_eq!(pool.stats().waits, 1, "one wait per alloc_async call");
+    drop(held);
+    assert_eq!(loads(&wakes), last_once(20), "only the last waker is woken");
+    assert_eq!(pool.stats().waiting, 0);
+    let w = new_waker(&wakes[0]);
+    assert!(matches!(
+        alloc.as_mut().poll(&mut Context::from_waker(&w)),
+        Poll::Ready(_)
+    ));
+}
+
+/// A waiting `Alloc` future dropped before it completes takes its registration back. Before,
+/// it stayed until a returning block woke it.
+#[test]
+fn a_dropped_alloc_future_takes_its_registration_back() {
+    let pool = BlockPool::new(1, 64);
+    let held = pool.try_alloc().unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    {
+        let mut alloc = std::pin::pin!(pool.alloc_async());
+        let w = new_waker(&wakes);
+        assert!(alloc
+            .as_mut()
+            .poll(&mut Context::from_waker(&w))
+            .is_pending());
+        assert_eq!(pool.stats().waiting, 1);
+    }
+    assert_eq!(
+        pool.stats().waiting,
+        0,
+        "the dropped future's registration is gone"
+    );
+    drop(held);
+    assert_eq!(
+        wakes.load(SeqCst),
+        0,
+        "nothing is woken for a future that is gone"
+    );
+}
+
+/// An inlet polled with a new waker each time holds one registration in its pool, a free
+/// wakes only the last waker, and the inlet takes its registration back when it drops.
+#[test]
+fn an_inlet_polled_with_new_wakers_keeps_one_pool_registration() {
+    let pool = BlockPool::new(3, 64);
+    let mut g = Graph::new();
+    let inlet = g.inlet_with_pool(pool.clone());
+    let q = g.queue(inlet, Queue::blocks(4));
+    let out = g.outlet(q);
+    let mut running = g
+        .start(&Runtime::new())
+        .expect("the pool passes PoolTooSmall");
+    let mut tx = running.inlet(inlet);
+    let rx = running.outlet(out);
+    // Every block is out, held here, so the inlet must wait.
+    let mut held: Vec<_> = (0..3).map(|_| pool.try_alloc().unwrap()).collect();
+    let wakes = counters(20);
+    for c in &wakes {
+        let w = new_waker(c);
+        assert!(tx.poll_alloc(&mut Context::from_waker(&w)).is_pending());
+        assert_eq!(pool.stats().waiting, 1, "one registration per inlet");
+    }
+    drop(held.pop());
+    assert_eq!(loads(&wakes), last_once(20), "only the last waker is woken");
+    let w = new_waker(&Arc::new(AtomicUsize::new(0)));
+    let Poll::Ready(Ok(block)) = tx.poll_alloc(&mut Context::from_waker(&w)) else {
+        panic!("the returned block goes to the inlet");
+    };
+    assert_eq!(pool.stats().waiting, 0);
+    // Waiting again, then dropped: its registration goes with it.
+    assert!(tx.poll_alloc(&mut Context::from_waker(&w)).is_pending());
+    assert_eq!(pool.stats().waiting, 1);
+    drop(tx);
+    assert_eq!(
+        pool.stats().waiting,
+        0,
+        "the dropped inlet's registration is gone"
+    );
+    drop((block, held, rx));
+    let _ = within(10, move || running.wait().map(|_| ()));
+}
+
+/// A `poll_alloc` registration whose waker equals a waiting `Alloc` future's (one task polls
+/// both, as `join!` does) is kept even when that future goes away or moves to another waker.
+/// Before, `poll_alloc` skipped its registration for the future's equal entry, which the
+/// future's drop (or next poll) then removed (or re-pointed) without a wake: the free woke
+/// nothing, and the task that got `Pending` from `poll_alloc` slept with a block free.
+#[test]
+fn a_poll_alloc_registration_outlives_an_alloc_future_with_the_same_waker() {
+    for repoint in [false, true] {
+        let pool = BlockPool::new(1, 64);
+        let held = pool.try_alloc().unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let waker = new_waker(&wakes);
+        let mut cx = Context::from_waker(&waker);
+        let mut alloc = Box::pin(pool.alloc_async());
+        assert!(alloc.as_mut().poll(&mut cx).is_pending());
+        assert!(pool.poll_alloc(&mut cx).is_pending());
+        assert_eq!(
+            pool.stats().waiting,
+            2,
+            "the future's entry and poll_alloc's"
+        );
+        let other = Arc::new(AtomicUsize::new(0));
+        if repoint {
+            // The future moves to another task's waker.
+            let w = new_waker(&other);
+            assert!(alloc
+                .as_mut()
+                .poll(&mut Context::from_waker(&w))
+                .is_pending());
+            assert_eq!(pool.stats().waiting, 2);
+        } else {
+            drop(alloc);
+            assert_eq!(pool.stats().waiting, 1, "poll_alloc's entry stays");
+        }
+        drop(held);
+        assert_eq!(
+            wakes.load(SeqCst),
+            1,
+            "the free wakes the task that polled poll_alloc (repoint: {repoint})"
+        );
+        assert_eq!(other.load(SeqCst), usize::from(repoint));
+        assert_eq!(pool.stats().waiting, 0);
+    }
+}
+
+/// An inlet's `alloc_async` future dropped while it waits (a `select!`, a timeout) takes the
+/// inlet's registration back, though the inlet lives on. Before, it stayed until a returning
+/// block woke it, so `stats().waiting` counted a wait nobody was doing.
+#[test]
+fn an_inlet_alloc_async_dropped_while_waiting_takes_its_registration_back() {
+    let pool = BlockPool::new(3, 64);
+    let mut g = Graph::new();
+    let inlet = g.inlet_with_pool(pool.clone());
+    let q = g.queue(inlet, Queue::blocks(4));
+    let out = g.outlet(q);
+    let mut running = g
+        .start(&Runtime::new())
+        .expect("the pool passes PoolTooSmall");
+    let mut tx = running.inlet(inlet);
+    let rx = running.outlet(out);
+    let held: Vec<_> = (0..3).map(|_| pool.try_alloc().unwrap()).collect();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    {
+        let mut alloc = Box::pin(tx.alloc_async());
+        let w = new_waker(&wakes);
+        assert!(alloc
+            .as_mut()
+            .poll(&mut Context::from_waker(&w))
+            .is_pending());
+        assert_eq!(pool.stats().waiting, 1);
+    }
+    assert_eq!(
+        pool.stats().waiting,
+        0,
+        "the dropped future took the inlet's registration back"
+    );
+    drop(held);
+    assert_eq!(
+        wakes.load(SeqCst),
+        0,
+        "nothing woken for a wait that is gone"
+    );
+    // The inlet still allocates.
+    let block = tx.try_alloc().expect("blocks are back");
+    drop((block, tx, rx));
+    let _ = within(10, move || running.wait().map(|_| ()));
+}
+
+/// An inlet's `alloc_blocking` that a stop ends with an error takes its registration back,
+/// though the inlet lives on. Before, it stayed until a returning block or the inlet's drop.
+#[test]
+fn an_inlet_alloc_blocking_ended_by_a_stop_takes_its_registration_back() {
+    use datastream_rs::flow::{Reason, Stop};
+    within(20, || {
+        let pool = BlockPool::new(3, 64);
+        let mut g = Graph::new();
+        let inlet = g.inlet_with_pool(pool.clone());
+        let q = g.queue(inlet, Queue::blocks(4));
+        let out = g.outlet(q);
+        let mut running = g
+            .start(&Runtime::new())
+            .expect("the pool passes PoolTooSmall");
+        let mut tx = running.inlet(inlet);
+        let rx = running.outlet(out);
+        let h = running.handle();
+        let held: Vec<_> = (0..3).map(|_| pool.try_alloc().unwrap()).collect();
+        let p = pool.clone();
+        let producer = thread::spawn(move || {
+            let r = tx.alloc_blocking().map(|_| ());
+            // Still holding the inlet.
+            let waiting = p.stats().waiting;
+            drop(tx);
+            (r, waiting)
+        });
+        wait_until("the producer has registered", || pool.stats().waiting == 1);
+        let _stop = h.stop(Stop::Abort(Reason::msg("test stop")));
+        let (r, waiting) = producer.join().unwrap();
+        assert!(r.is_err(), "the stop ends the wait: {r:?}");
+        assert_eq!(waiting, 0, "the ended wait took its registration back");
+        drop((held, rx));
+        let _ = running.wait();
+    });
 }
 
 #[test]

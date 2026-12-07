@@ -21,6 +21,22 @@ use datastream_rs::flow::{
 
 // ===================================================================================== helpers
 
+/// Counts into a shared counter. Each waker built by [`new_waker`] is distinct (`will_wake` is
+/// false between them), like the new waker some executors and combinators pass on every poll.
+struct NewWake(Arc<AtomicUsize>);
+impl Wake for NewWake {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Relaxed);
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Relaxed);
+    }
+}
+
+fn new_waker(wakes: &Arc<AtomicUsize>) -> Waker {
+    Waker::from(Arc::new(NewWake(Arc::clone(wakes))))
+}
+
 /// Miri runs these tests orders of magnitude slower on a virtual clock, so hang guards stretch
 /// there; the harness's own time limit still catches a real hang.
 const MIRI_SLACK: u64 = if cfg!(miri) { 100 } else { 1 };
@@ -891,4 +907,42 @@ fn readiness_checks_after_finish_do_not_cancel_a_clean_close() {
     assert!(matches!(rx.try_recv(), Err(FlowError::Closed)));
     drop(tx);
     wait(running).unwrap();
+}
+
+/// Awaiting a running graph (`WaitGraph`) with a new waker on each poll keeps one entry among
+/// the graph's waiters, so the end wakes only the last waker. Before, each poll added an entry
+/// (they failed `will_wake` against each other), and the end woke all 20.
+#[test]
+fn awaiting_a_graph_with_new_wakers_keeps_one_waiter() {
+    use std::future::IntoFuture;
+    let mut g = Graph::new();
+    let inlet = g.inlet::<u64>();
+    let q = g.queue(inlet, Queue::blocks(4));
+    let out = g.outlet(q);
+    let mut running = g.start(&no_timeout_runtime()).unwrap();
+    let tx = running.inlet(inlet);
+    let rx = running.outlet(out);
+    let mut end = std::pin::pin!(running.into_future());
+    let wakes: Vec<_> = (0..20).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+    for c in &wakes {
+        let w = new_waker(c);
+        assert!(end.as_mut().poll(&mut Context::from_waker(&w)).is_pending());
+    }
+    // The inlet is the graph's one part: dropping it ends the graph on this thread.
+    drop((tx, rx));
+    let after = Arc::new(AtomicUsize::new(0));
+    let w = new_waker(&after);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10 * MIRI_SLACK);
+    while end.as_mut().poll(&mut Context::from_waker(&w)).is_pending() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the graph did not end"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    let woken: Vec<usize> = wakes.iter().map(|c| c.load(Relaxed)).collect();
+    let mut last_once = vec![0; 20];
+    last_once[19] = 1;
+    assert_eq!(woken, last_once, "the end wakes only the last waker, once");
+    assert_eq!(after.load(Relaxed), 0);
 }

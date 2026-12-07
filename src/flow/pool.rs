@@ -180,9 +180,10 @@
 //!   they drop; freers release theirs with their push) before the free. A freer touches the pool
 //!   only while its block is still out (reading the capacity and draining waiters both happen
 //!   before its push), and after the push only if the push made it the last.
-//! - **No lost wakeups.** A waiter registers its waker in the waiter list (a mutex), then loads
-//!   the word: it takes a block if the count is non-zero, returns `Pending` if `WAITING` is
-//!   already set, and otherwise sets `WAITING` with a CAS that expects an empty word. A freer
+//! - **No lost wakeups.** A waiter registers its waker in the waiter list (a mutex; a waiter
+//!   already listed updates its entry instead), then loads the word: it takes a block if the
+//!   count is non-zero, returns `Pending` if `WAITING` is already set, and otherwise sets
+//!   `WAITING` with a CAS that expects an empty word. A freer
 //!   that finds `WAITING` clears it (a CAS, without pushing), drains the list into a local
 //!   vector while its block keeps the pool alive, retries its push, and wakes what it drained
 //!   after the push succeeds. Since a push never hides a waiter (it is only attempted on a word
@@ -788,10 +789,76 @@ impl Drop for AllocGuard<'_> {
 struct Cold {
     /// Live `BlockPool` handles.
     handles: AtomicUsize,
-    /// Wakers of allocators waiting for a block (see the waiter protocol in the module docs).
-    waiters: Mutex<Vec<Waker>>,
+    /// Allocators waiting for a block (see the waiter protocol in the module docs).
+    waiters: Mutex<Waiters>,
     /// Allocation requests that found the pool empty (see [`PoolStats::waits`]).
     waits: AtomicU64,
+}
+
+/// The waiter list. A waiter that keeps state between polls (an [`Alloc`] future,
+/// `alloc_blocking`, an inlet) holds a [`WaitKey`] to one entry and updates that entry when it
+/// is polled again, so the list holds at most one entry per such waiter whatever wakers its
+/// task passes. The stateless [`BlockPool::poll_alloc`] adds unkeyed entries, deduplicated
+/// only by `Waker::will_wake`. A freer that clears `WAITING` drains every entry.
+///
+/// An unkeyed registration is skipped only for an equal *unkeyed* entry. Only a freer's drain
+/// removes those, and it wakes them. A keyed entry may leave without a wake (its waiter forgets
+/// it) or change waker (its waiter is polled with another), so an unkeyed registration it
+/// stood in for would be lost.
+#[derive(Default)]
+struct Waiters {
+    /// The last key handed out (key 0 marks an unkeyed entry).
+    last_key: u64,
+    list: Vec<(u64, Waker)>,
+}
+
+impl Waiters {
+    fn register(&mut self, key: Option<&mut WaitKey>, waker: &Waker) {
+        let Some(key) = key else {
+            if !self.list.iter().any(|(e, w)| *e == 0 && w.will_wake(waker)) {
+                self.list.push((0, waker.clone()));
+            }
+            return;
+        };
+        if let Some(k) = key.0 {
+            if let Some((_, w)) = self.list.iter_mut().find(|(e, _)| *e == k) {
+                if !w.will_wake(waker) {
+                    w.clone_from(waker);
+                }
+                return;
+            }
+        }
+        // Not listed yet, or a freer drained the entry (and woke it) since.
+        self.last_key += 1;
+        key.0 = Some(self.last_key);
+        self.list.push((self.last_key, waker.clone()));
+    }
+}
+
+/// A waiter's entry in its pool's waiter list (see [`Waiters`]): polled again, the waiter
+/// updates its entry instead of adding one. [`BlockPool::forget`] removes the entry when the
+/// waiter goes away. Use a key with one pool only.
+#[derive(Debug, Default)]
+pub(crate) struct WaitKey(Option<u64>);
+
+/// A blocking allocation's entry: forgets its key's entry when dropped, whichever way the
+/// allocation ends (a block, an error, or unwinding).
+pub(crate) struct Registration<'a> {
+    pool: &'a BlockPool,
+    pub(crate) key: WaitKey,
+}
+
+impl<'a> Registration<'a> {
+    /// Takes over `key` (and its entry, if listed).
+    pub(crate) fn new(pool: &'a BlockPool, key: WaitKey) -> Self {
+        Registration { pool, key }
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.pool.forget(&mut self.key);
+    }
 }
 
 /// One pool: its blocks, its free list and its waiters. Heap-allocated once and freed by
@@ -852,7 +919,7 @@ impl Shared {
             backing,
             cold: CachePadded::new(Cold {
                 handles: AtomicUsize::new(1),
-                waiters: Mutex::new(Vec::new()),
+                waiters: Mutex::new(Waiters::default()),
                 waits: AtomicU64::new(0),
             }),
         });
@@ -939,7 +1006,9 @@ impl Shared {
         // could have seen this WAITING (the waiter protocol in the module docs).
         match self.head.compare_exchange(w.0, cleared.0, Relaxed, Relaxed) {
             Ok(_) => {
-                self.cold.waiters.with(|list| woken.append(list));
+                self.cold
+                    .waiters
+                    .with(|ws| woken.extend(ws.list.drain(..).map(|(_, w)| w)));
                 cleared
             }
             Err(seen) => Word(seen),
@@ -1142,12 +1211,13 @@ impl BlockPool {
         self.note_wait();
         let mut idle = Idle::new();
         let mut waker: Option<Waker> = None;
+        let mut entry = Registration::new(self, WaitKey::default());
         loop {
             let ready = if idle.parks() {
                 let w = waker.get_or_insert_with(|| {
                     Waker::from(std::sync::Arc::new(ThreadWake(std::thread::current())))
                 });
-                self.poll_take(&mut Context::from_waker(w))
+                self.poll_take(&mut Context::from_waker(w), Some(&mut entry.key))
             } else {
                 self.try_take().map_or(Poll::Pending, Poll::Ready)
             };
@@ -1160,9 +1230,15 @@ impl BlockPool {
 
     /// A free block if there is one; otherwise registers `cx`'s waker to be woken when a block
     /// returns, and returns `Pending`. (Each `Pending` counts in [`PoolStats::waits`].)
+    ///
+    /// This call keeps no state, so it can skip a registration only when `cx`'s waker
+    /// `will_wake` one already registered. A task polled again with a waker that does not (an
+    /// executor or combinator may pass a new one on every poll) adds another, until a returning
+    /// block wakes them all. A task should rather await [`alloc_async`](Self::alloc_async),
+    /// whose future keeps a single registration.
     #[inline]
     pub fn poll_alloc(&self, cx: &mut Context<'_>) -> Poll<WritableBlock<Buf>> {
-        let poll = self.poll_take(cx);
+        let poll = self.poll_take(cx, None);
         if poll.is_pending() {
             self.note_wait();
         }
@@ -1171,12 +1247,13 @@ impl BlockPool {
 
     /// A free block, awaiting one if every block is out.
     ///
-    /// Dropping the future before it completes leaves its waker registered until the next
-    /// returning block wakes it (a spurious wake) or the pool goes away.
+    /// The future keeps one registration in the pool, updated when it is polled again with
+    /// another waker, and removes it when dropped.
     pub fn alloc_async(&self) -> Alloc<'_> {
         Alloc {
             pool: self,
             waited: false,
+            key: WaitKey::default(),
         }
     }
 
@@ -1235,7 +1312,7 @@ impl BlockPool {
             returned: allocated - outstanding,
             waits: sh.cold.waits.load(Relaxed),
             min_available,
-            waiting: sh.cold.waiters.with(|list| list.len()),
+            waiting: sh.cold.waiters.with(|ws| ws.list.len()),
         }
     }
 
@@ -1266,8 +1343,13 @@ impl BlockPool {
     }
 
     /// [`poll_alloc`](Self::poll_alloc) without counting a wait. With the heads' try context it
-    /// registers nothing.
-    pub(crate) fn poll_take(&self, cx: &mut Context<'_>) -> Poll<WritableBlock<Buf>> {
+    /// registers nothing. With `key` it registers (or updates) that waiter's entry; without,
+    /// an unkeyed one (see [`Waiters`]).
+    pub(crate) fn poll_take(
+        &self,
+        cx: &mut Context<'_>,
+        mut key: Option<&mut WaitKey>,
+    ) -> Poll<WritableBlock<Buf>> {
         if let Some(block) = self.try_take() {
             return Poll::Ready(block);
         }
@@ -1277,16 +1359,22 @@ impl BlockPool {
         let sh = self.shared();
         // Register first, then publish WAITING (or see it published), then recheck: see the
         // waiter protocol in the module docs.
-        sh.cold.waiters.with(|list| {
-            if !list.iter().any(|w| w.will_wake(cx.waker())) {
-                list.push(cx.waker().clone());
-            }
-        });
+        sh.cold
+            .waiters
+            .with(|ws| ws.register(key.as_deref_mut(), cx.waker()));
         let mut w = Word(sh.head.load(Relaxed));
         loop {
             if w.count() > 0 {
-                // A block came back meanwhile. Our registration stays: at worst a spurious wake.
+                // A block came back meanwhile. A keyed waiter takes its entry back; an unkeyed
+                // one stays (at worst a spurious wake). Elsewhere a keyed waiter can hold a
+                // block with its entry still listed only briefly: once it has set or seen
+                // `WAITING`, a freer clears that before the next push and drains after this
+                // registration, though another freer may push (and the waiter take that block)
+                // between the clear and the drain. The drain, or the waiter's drop, removes it.
                 if let Some(block) = self.try_take() {
+                    if let Some(key) = key {
+                        self.forget(key);
+                    }
                     return Poll::Ready(block);
                 }
                 w = Word(sh.head.load(Relaxed));
@@ -1303,6 +1391,23 @@ impl BlockPool {
                 Err(seen) => w = Word(seen),
             }
         }
+    }
+
+    /// Removes `key`'s entry from the waiter list, if a freer has not drained it already. Takes
+    /// no lock for a key that never registered (an allocation that did not wait).
+    #[inline]
+    pub(crate) fn forget(&self, key: &mut WaitKey) {
+        if let Some(k) = key.0.take() {
+            self.forget_entry(k);
+        }
+    }
+
+    #[cold]
+    fn forget_entry(&self, k: u64) {
+        self.shared()
+            .cold
+            .waiters
+            .with(|ws| ws.list.retain(|(e, _)| *e != k));
     }
 
     /// Counts an allocation request that found the pool empty.
@@ -1368,18 +1473,27 @@ pub struct Alloc<'a> {
     pool: &'a BlockPool,
     /// Counted in the pool's waits already (once per call).
     waited: bool,
+    /// The future's entry in the waiter list.
+    key: WaitKey,
 }
 
 impl Future for Alloc<'_> {
     type Output = WritableBlock<Buf>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let poll = self.pool.poll_take(cx);
-        if poll.is_pending() && !self.waited {
-            self.waited = true;
-            self.pool.note_wait();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let poll = this.pool.poll_take(cx, Some(&mut this.key));
+        if poll.is_pending() && !this.waited {
+            this.waited = true;
+            this.pool.note_wait();
         }
         poll
+    }
+}
+
+impl Drop for Alloc<'_> {
+    fn drop(&mut self) {
+        self.pool.forget(&mut self.key);
     }
 }
 
@@ -1413,8 +1527,13 @@ pub struct PoolStats {
     /// Fewest free blocks right after an allocation (`capacity` if none happened). 0 means the
     /// pool ran dry at least once.
     pub min_available: usize,
-    /// Wakers registered now: waiting allocators, plus abandoned waits not yet cleared by a
-    /// returning block.
+    /// Wakers registered now. An [`Alloc`] future and an inlet's `alloc_async` each hold one
+    /// while they wait, and a blocking allocation (the pool's or an inlet's `alloc_blocking`)
+    /// while it parks: with a `Block` wait strategy, after its spins and yields (`Spin`,
+    /// `Yield` and `Sleep` only poll, and register nothing). Each removes it when it stops
+    /// waiting or is dropped. An inlet's `poll_alloc` holds one per inlet, which lasts until a
+    /// returning block wakes it or the inlet drops. [`BlockPool::poll_alloc`] registrations
+    /// (one per distinct waker) last until a returning block wakes them.
     pub waiting: usize,
 }
 
@@ -1556,6 +1675,35 @@ mod loom {
             }
             drop((mine, theirs));
             assert_eq!(pool.available(), 2);
+        });
+    }
+
+    /// A waiter polled again with another waker while a free drains the list: its keyed entry
+    /// is updated in place before the drain or pushed anew after it, so the free (or the
+    /// recheck) reaches the waker of the last poll. Keeping the first waker, which does
+    /// nothing, would leave this thread parked, which loom reports as a deadlock.
+    #[test]
+    fn a_waiter_polled_again_with_a_new_waker_is_woken_through_it() {
+        model(3, || {
+            let pool = BlockPool::new(1, 64);
+            let held = pool.try_alloc().unwrap();
+            let t = thread::spawn(move || drop(held));
+            {
+                let mut alloc = std::pin::pin!(pool.alloc_async());
+                let first = alloc.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                let block = match first {
+                    Poll::Ready(block) => block,
+                    Poll::Pending => block_on(alloc.as_mut()),
+                };
+                drop(block);
+                assert_eq!(
+                    pool.stats().waiting,
+                    0,
+                    "no entry left once it has its block"
+                );
+            }
+            t.join().unwrap();
+            assert_eq!(pool.available(), 1);
         });
     }
 

@@ -504,3 +504,243 @@ fn concurrent_editors_of_one_segment_count_once_in_its_flags_word() {
     let mut report = running.wait().unwrap();
     assert_eq!(report.take(sum).unwrap().0, 3);
 }
+
+/// Counts its wakes. Each waker made by [`new_waker`] is distinct (`will_wake` is false
+/// between them), like the new waker some executors and combinators pass on every poll.
+struct NewWake(Arc<AtomicUsize>);
+impl std::task::Wake for NewWake {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Relaxed);
+    }
+}
+
+fn new_waker(wakes: &Arc<AtomicUsize>) -> std::task::Waker {
+    std::task::Waker::from(Arc::new(NewWake(Arc::clone(wakes))))
+}
+
+fn counters(n: usize) -> Vec<Arc<AtomicUsize>> {
+    (0..n).map(|_| Arc::new(AtomicUsize::new(0))).collect()
+}
+
+fn loads(counters: &[Arc<AtomicUsize>]) -> Vec<usize> {
+    counters.iter().map(|c| c.load(Relaxed)).collect()
+}
+
+/// The graph's end wakes each waiter (`WaitGraph`, `EditFuture`) once, through the waker it
+/// was last polled with, however many distinct wakers it was polled with before; a waiter that
+/// forgot its entry (dropped before the end) is not woken. Before, every poll with a waker
+/// that failed `will_wake` against the listed ones added an entry, and the end woke them all.
+#[test]
+fn completion_keeps_one_entry_per_waiter() {
+    use super::pipe::Completion;
+    use std::task::Context;
+
+    let completion = Completion::new(1, Vec::new());
+    let (kept, dropped) = (counters(10), counters(10));
+    let (mut a, mut b) = (None, None);
+    for (ka, kb) in kept.iter().zip(&dropped) {
+        assert!(completion
+            .poll_done(&mut Context::from_waker(&new_waker(ka)), &mut a)
+            .is_pending());
+        assert!(completion
+            .poll_done(&mut Context::from_waker(&new_waker(kb)), &mut b)
+            .is_pending());
+        assert_eq!(completion.test_waiters(), 2, "one entry per waiter");
+    }
+    completion.forget(&mut b);
+    assert_eq!(b, None);
+    assert_eq!(completion.test_waiters(), 1);
+    completion.finish(Ok(()), Vec::new());
+    let mut last_only = vec![0; 10];
+    last_only[9] = 1;
+    assert_eq!(
+        loads(&kept),
+        last_only,
+        "the waiter that stayed is woken once, through its last waker"
+    );
+    assert_eq!(
+        loads(&dropped),
+        vec![0; 10],
+        "none for the one that forgot its entry"
+    );
+    assert_eq!(completion.test_waiters(), 0);
+    let w = new_waker(&kept[0]);
+    assert!(completion
+        .poll_done(&mut Context::from_waker(&w), &mut a)
+        .is_ready());
+}
+
+/// An inlet into a full one-block queue, with one more block stashed, so a drain stop waits
+/// for the outlet to make room.
+fn stashed_drain_graph() -> (
+    super::RunningGraph,
+    super::Inlet<u64>,
+    super::Outlet<u64>,
+    super::GraphHandle,
+) {
+    let mut g = Graph::new();
+    let inlet = g.inlet::<u64>();
+    let q = g.queue(inlet, Queue::blocks(1));
+    let out = g.outlet(q);
+    let mut running = g.start(&Runtime::new()).unwrap();
+    let mut tx = running.inlet(inlet);
+    let rx = running.outlet(out);
+    let h = running.handle();
+    tx.push(0).unwrap();
+    tx.push(1).unwrap(); // The queue is full: stashed.
+    (running, tx, rx, h)
+}
+
+/// A drain stop's future (`EditFuture`) polled with a new waker each time keeps one entry among
+/// the graph's waiters, and the end wakes it through the last one only.
+#[test]
+fn a_drain_stop_polled_with_new_wakers_keeps_one_completion_entry() {
+    use std::future::{Future, IntoFuture};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    let (running, tx, mut rx, h) = stashed_drain_graph();
+    let completion = Arc::clone(&running.completion);
+    let mut stop = h.stop(super::Stop::Drain).into_future();
+    let wakes = counters(20);
+    let mut last = None;
+    for c in &wakes {
+        let w = new_waker(c);
+        assert!(
+            Pin::new(&mut stop)
+                .poll(&mut Context::from_waker(&w))
+                .is_pending(),
+            "the stash waits for room"
+        );
+        assert_eq!(completion.test_waiters(), 1, "one entry for the stop");
+        last = Some(w);
+    }
+    let last = last.unwrap();
+    assert_eq!(*rx.recv().unwrap(), 0, "room for the stash");
+    // The stop's own poll pushes the stash and ends the graph.
+    let deadline = Instant::now() + Duration::from_secs(10 * MIRI_SLACK);
+    loop {
+        match Pin::new(&mut stop).poll(&mut Context::from_waker(&last)) {
+            Poll::Ready(r) => break assert!(r.is_ok(), "{r:?}"),
+            Poll::Pending => assert!(Instant::now() < deadline, "the drain did not finish"),
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let woken = loads(&wakes);
+    assert_eq!(
+        woken[..19],
+        [0; 19],
+        "earlier wakers are not woken: {woken:?}"
+    );
+    assert!(woken[19] >= 1, "the last waker is woken: {woken:?}");
+    assert_eq!(completion.test_waiters(), 0);
+    drop((stop, tx, rx, running));
+}
+
+/// A drain stop's future and a graph's future dropped while they wait take their entries among
+/// the graph's waiters back, so the end does not wake them.
+#[test]
+fn dropped_graph_futures_take_their_completion_entries_back() {
+    use std::future::{Future, IntoFuture};
+    use std::pin::Pin;
+    use std::task::Context;
+
+    let (running, tx, mut rx, h) = stashed_drain_graph();
+    let completion = Arc::clone(&running.completion);
+    let mut stop = h.stop(super::Stop::Drain).into_future();
+    let stop_wakes = Arc::new(AtomicUsize::new(0));
+    assert!(Pin::new(&mut stop)
+        .poll(&mut Context::from_waker(&new_waker(&stop_wakes)))
+        .is_pending());
+    assert_eq!(completion.test_waiters(), 1);
+    // Dropping it hands the drain to a helper thread (which waits for room).
+    drop(stop);
+    assert_eq!(completion.test_waiters(), 0, "the stop's entry is gone");
+    let mut end = Box::pin(running.into_future());
+    let end_wakes = Arc::new(AtomicUsize::new(0));
+    for _ in 0..3 {
+        assert!(end
+            .as_mut()
+            .poll(&mut Context::from_waker(&new_waker(&end_wakes)))
+            .is_pending());
+        assert_eq!(completion.test_waiters(), 1);
+    }
+    drop(end);
+    assert_eq!(
+        completion.test_waiters(),
+        0,
+        "the graph future's entry is gone"
+    );
+    assert_eq!(*rx.recv().unwrap(), 0, "room for the stash");
+    let c = Arc::clone(&completion);
+    within(10, move || c.wait());
+    assert_eq!(
+        end_wakes.load(Relaxed),
+        0,
+        "the end wakes no graph future that is gone"
+    );
+    drop((tx, rx));
+}
+
+/// A drain stop's future whose try at the drain leaves the stash, while another driver takes
+/// the full queue's producer slot from it, pushes the stash when room appears and so ends the
+/// graph, all before the future checks for the end: the future returns the result at once.
+/// Before, it discarded that check's `Ready` and returned `Pending` with no entry among the
+/// graph's waiters and no longer in the queue's slot, so nothing would wake it again.
+#[test]
+fn a_drain_stop_that_another_driver_ends_meanwhile_returns_at_once() {
+    use super::edit::hooks::AFTER_DRAIN_TRY;
+    use std::future::{Future, IntoFuture};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    let (running, tx, rx, h) = stashed_drain_graph();
+    let mut stop = h.stop(super::Stop::Drain).into_future();
+    let other_wakes = Arc::new(AtomicUsize::new(0));
+    let mut other = Some((rx, h.clone(), Arc::clone(&other_wakes)));
+    // Runs on this thread, inside the poll below, between its try and its check.
+    AFTER_DRAIN_TRY.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let Some((mut rx, h, other_wakes)) = other.take() else {
+                return;
+            };
+            // Another task's drain stop tries the drain while the queue is still full, and
+            // takes its producer slot.
+            let w = new_waker(&other_wakes);
+            let mut o = h.stop(super::Stop::Drain).into_future();
+            assert!(Pin::new(&mut o)
+                .poll(&mut Context::from_waker(&w))
+                .is_pending());
+            assert_eq!(*rx.recv().unwrap(), 0, "room for the stash");
+            assert!(
+                other_wakes.load(Relaxed) >= 1,
+                "room wakes the driver that tried last"
+            );
+            // Woken, it pushes the stash, which ends the graph.
+            let r = Pin::new(&mut o).poll(&mut Context::from_waker(&w));
+            assert!(
+                matches!(r, Poll::Ready(Ok(_))),
+                "the other driver ends the graph: {r:?}"
+            );
+            drop((o, rx));
+        }));
+    });
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let poll = Pin::new(&mut stop).poll(&mut Context::from_waker(&new_waker(&wakes)));
+    AFTER_DRAIN_TRY.with(|hook| *hook.borrow_mut() = None);
+    assert!(
+        other_wakes.load(Relaxed) >= 1,
+        "the other driver ran inside the poll"
+    );
+    assert!(running.is_finished());
+    assert_eq!(
+        wakes.load(Relaxed),
+        0,
+        "nothing woke this future: returning Pending would have left it asleep"
+    );
+    assert!(
+        matches!(poll, Poll::Ready(Ok(_))),
+        "the stop sees the end it would otherwise miss: {poll:?}"
+    );
+    drop((stop, tx, running));
+}

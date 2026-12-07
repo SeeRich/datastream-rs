@@ -74,7 +74,7 @@ All numbers come from one machine: an Intel i9-9900K (8 cores, 16 threads, 16 Mi
   - Stacked Borrows: all 243 tests ran. 235 pass; the 8 that re-run their binary as a child process are ignored, and their 8 children pass when run directly.
   - Schedules: the 71 lib and pool tests pass under 8 seeds each.
   - Tree Borrows: all 243 tests ran. 235 pass, the slowest in 78 minutes; the same 8 are ignored, and their 8 children pass.
-  - Miri found two test races, both fixed in the tests: a wake-batch test that assumed where a task parks, and a stats check whose single read of a `Relaxed` counter weak memory let lag. It also found one robustness issue, waiter lists that grow with wakers that fail `will_wake` (§11).
+  - Miri found two test races, both fixed in the tests: a wake-batch test that assumed where a task parks, and a stats check whose single read of a `Relaxed` counter weak memory let lag. It also found one robustness issue, waiter lists that grow with wakers that fail `will_wake`. Every waiter that keeps state between polls now holds one entry, and only the stateless `BlockPool::poll_alloc` still deduplicates by `will_wake` (§3.3, item 10; §11).
 
 ---
 
@@ -175,9 +175,56 @@ The work ran as a sequence of multi-agent phases. Agents worked in parallel with
        - The eager check and the stale-marker model were mutation-tested. An async head that ignores `Tokio::spawn`'s no-timeout mark fails the test in 20 of 20 native release runs; an earlier draft's eager check, made once before the first burst, caught it in only 2 of 40. Loading the marker before the flag fails the stale-marker model.
        - The fixed test passes all 32 seeds.
      - `r2_device_window_is_never_exceeded` read a device stage's peak counter once. The stage records it in a `Relaxed` counter just after each submit, and Miri's weak-memory emulation showed the read lagging. The test now waits for the counter to catch up.
-     - `poll_alloc_registers_once_and_is_woken_by_a_free` failed because Miri does not merge the vtables of a std `Waker` and its clone, so `will_wake` returns false between them. std documents that false negative as allowed. The test now polls with a clone under Miri. The library weakness it exposes, waiter lists that grow with such wakers, is in §11.
+     - `poll_alloc_registers_once_and_is_woken_by_a_free` failed because Miri does not merge the vtables of a std `Waker` and its clone, so `will_wake` returns false between them. std documents that false negative as allowed. The test now polls with a clone under Miri. The library weakness it exposed, waiter lists that grow with such wakers, was fixed next (item 10). The test still polls with a clone, because the stateless `BlockPool::poll_alloc` it tests still deduplicates by `will_wake` (§11).
      - The rest were timing assumptions and unscaled timeouts, fixed as listed above.
    - **Non-test builds.** Apart from the `cfg(miri)` check in `membarrier::available()` and doc comments (`Tokio`'s rustdoc, the `queue` module docs), every change is in tests or behind `#[cfg(test)]`. The inlet and segment hooks are `#[cfg(all(test, not(loom)))]`. The queue's `parked_at` marker and `Writer::test_parked_at` are plain `#[cfg(test)]`, because the loom models use them. So native non-test machine code is unchanged; only panic line numbers shift.
+10. **Waiter lists, after Miri.** The growth that Miri exposed (item 9) was then fixed. Each waiter that keeps state between polls holds a key to one entry, as `register_interrupt` does: an `Alloc` future, a blocking allocation, an inlet, `WaitGraph` and `EditFuture`. A re-poll updates the entry in place, and dropping the waiter removes it (§11).
+    - **Regression tests,** each checked to fail on the unfixed tree:
+      - An `Alloc` future and an inlet polled 20 times with new wakers keep one registration, and a free wakes only the last waker. Before, there were 20 entries and each was woken.
+      - A graph awaited the same way is woken once, through the last waker. Before, all 20 were woken.
+      - Dropped futures take their entries back.
+      - A new loom model polls a pool waiter again with a new waker.
+    - **Review, round 1.** Three lenses: the pool protocol, the completion waiters, and completeness and tests. A refuter checked each finding. Confirmed:
+      - Important: the change made the stateless `poll_alloc`'s deduplication unsafe. It skipped its registration for an equal keyed entry, which can now leave without a wake. Take one task that polls an `Alloc` future and `poll_alloc` with one waker (as `join!` does), then drops the future: the free woke nothing, though a block was free. `poll_alloc` now deduplicates only against its own entries.
+      - Important: the module docs linked a private type, which fails `cargo doc` under the module's lint.
+      - Minor:
+        - a comment and two docs misstated invariants;
+        - the tests' wakers all shared one counter, so they could not tell the last waker from the first;
+        - an inlet's `alloc_async` dropped while waiting, or an `alloc_blocking` ended by an error, left its entry until a free or the inlet's drop;
+        - nothing tested `EditFuture`'s keyed path.
+      - Pre-existing: a drain stop's future discarded the end check's `Ready` when its own try left stashes. A second driver could take the full queue's producer slot and end the graph between that try and the check. The future then stayed `Pending`, with nothing to wake it. It now returns the result. A test-only hook between the try and the check sets up that race.
+      - Refuted: that the graph-await test's 50 ms sleep was racy. The end runs on the test thread there.
+    - **Review, round 2,** of those fixes, by two lenses: the library, and tests and docs. Confirmed:
+      - The hook test's first version ended the graph without taking the slot, so it tested the `Ready` but not the lost wakeup. It was rewritten: the second driver now takes the slot, and the test checks that nothing woke the future.
+      - §11 still stated the old deduplication rule.
+      - `PoolStats::waiting`'s doc overstated when blocking allocations register; they do only while they park.
+      - A pre-existing limitation of drain stops, now documented in §11 and in `GraphHandle::stop`: a second waiter that takes the queues' producer slots and then stops waiting while still alive leaves an awaiting task asleep.
+    - **Mutation checks.** Ten mutants each restore one defect:
+      - `poll_alloc` deduplicating against keyed entries;
+      - a keyed entry that keeps its first waker, in the pool and in the completion;
+      - `EditFuture` registering unkeyed;
+      - `WaitGraph`, `EditFuture`, `Registration` and `alloc_async` drops that keep their entry;
+      - the old drain branch;
+      - the recheck path keeping its entry.
+
+      Each mutant fails at least one test. The last fails only the loom model.
+    - **Checks.**
+      - Release and debug suites.
+      - Loom: 34 models, 6 of them in `pool.rs`.
+      - ASan on the lib, pool, review and edit tests.
+      - Miri on the final tree, as in item 9:
+        - Stacked Borrows: all 254 tests ran. 246 pass; the 8 that re-run their binary as a child process are ignored, and their 8 children pass.
+        - Tree Borrows: the 97 lib, pool and review tests pass.
+        - Schedules: the 81 lib and pool tests and the graph-waiter test pass under 8 seeds each.
+        - Miri reported no undefined behaviour or data race, and no leak apart from the intended one: the two `quiesce`-panic children again run with `-Zmiri-ignore-leaks`.
+      - Clippy, rustfmt, and rustdoc with `-D warnings`.
+      - The new tests passed 50 repeated runs.
+    - **Hot path.** The per-block code of `flow_pool_source` and `flow_chain` was compared with HEAD:
+      - Unchanged after normalising offsets: `QueueTx::push`, `Node::push`, the tee, the release, `try_take`, the inlet's batch push and both benchmarks' `main`.
+      - `Inlet::alloc_blocking`'s fast path has the same instructions apart from register allocation: it reloads the pool pointer from its stack slot before the final decrement.
+      - `Alloc`'s drop and `Inlet::alloc_async` add one inline check of an `Option` per allocation.
+
+      The benchmarks were not rerun.
 
 ---
 
@@ -1390,19 +1437,17 @@ At its default size (2 × 200,000 × 16 KiB) the demo passes every check in both
 - **Stop races that leave the result and downstream disagreeing.** Both are pre-existing, and in neither is an error lost:
   - A push whose processor panics closes the inlet's push window before handling the panic. A stop that takes the segment in that gap wins. With `stop(Abort)` the graph reports `Aborted` instead of `Panicked`. With `stop(Drain)` it reports `Panicked`, but downstream may see a clean close. Handling the panic inside the window would change the per-block push code, so it was left.
   - An `Inlet::abort` that lands between a drain stop's `finish` and its report turns the part into an abort. If nothing was stashed, `finish` has already closed the queues, so downstream sees a clean end while the graph reports `Aborted`. `GraphHandle::stop`'s rustdoc states it.
+- **Waiters of drain stops share the full queues' producer slots** (pre-existing). Each try at the drain takes them over, so room wakes only the waiter that tried last, which then pushes the stashes for all of them. Threads in `Edit::wait` and the helper thread keep trying (they park for at most 10 ms). But if the last waiter is an edit that stopped waiting while still alive (an expired `wait_timeout`, a task that stopped polling it), a task awaiting another drain stop of the same graph sleeps until that edit is waited again or dropped. `GraphHandle::stop`'s rustdoc states it. A fix would keep every driver's waker in the drain state, keyed, behind one waker on the queues that wakes them all. Not built.
 - **`Drop`s during a stop.** A block's or a stage's `Drop` that a stop runs may stop the graph and drop the returned edit. If it waits for the graph to end, it can block when other parts can end only after it returns. A drain stop delivers every drained segment's report before it drops any of their trees. So blocks left in queues that every subscriber had left can return to their pool just after `RunningGraph::wait` returns.
 - **Devices.**
   - With its window full, a device stage notices an abort of its input queue only at the next completion. `GraphHandle::stop` reaches it at once.
   - If `quiesce` panics or never completes, the stage leaks the in-flight blocks and their pool capacity rather than return memory the device might still write.
 - **Pools.** A recycled `Buf` holds its previous holder's bytes, because pools do not zero blocks on reuse.
-- **Waiter lists deduplicate only by `Waker::will_wake`.** `BlockPool`'s allocation waiters and a graph's completion waiters (`WaitGraph`, `EditFuture`) add a task's waker unless it `will_wake`s one already listed. Some wakers fail `will_wake` against the previous waker of the same task: an executor or combinator that makes a fresh waker on every poll (the `Future` contract allows it), and, under Miri, a std `Wake` waker polled as `Waker::from` made it, which fails `will_wake` against its own clones (the pool's own `alloc_blocking` polls that way). Such a task adds one entry per pending poll, and each entry is woken.
-  - A starved allocator's entries accumulate until the next free.
-  - A graph waiter's entries accumulate for the graph's whole life, and keep their tasks alive until it ends.
-  - No wakeup is lost. Natively, Tokio and `futures` wakers, and std `Wake` wakers made once per task, are not affected.
-  - Fix, not built: give each waiter a key and update its entry in place, as `register_interrupt` already does. That bounds the lists by the number of live waiters. It would also let a dropped allocation future remove its entry, instead of leaving it for the next free to wake.
+- **`BlockPool::poll_alloc` deduplicates only by `Waker::will_wake`.** It keeps no state between calls, so it adds the caller's waker unless that `will_wake`s one an earlier `poll_alloc` registered (not one a keyed waiter holds: that entry can leave without a wake). Some wakers fail `will_wake` against the previous waker of the same task: an executor or combinator that makes a fresh waker on every poll (the `Future` contract allows it), and, under Miri, a std `Wake` waker polled as `Waker::from` made it, which fails `will_wake` against its own clones. A task that polls `poll_alloc` with such wakers adds one entry per pending poll, until the next free wakes them all. No wakeup is lost, and its rustdoc points tasks to `alloc_async`.
+  - Every other waiter of the pool and of a graph's completion now holds a key to one entry: an `Alloc` future, a blocking allocation, an inlet (`alloc_blocking` and `Inlet::poll_alloc`), `WaitGraph` and `EditFuture`. Polled again, it updates its entry in place; dropped, it removes it, as `register_interrupt` does. These lists are bounded by the number of live waiters (§3.3, item 10). Before that fix, every one of them deduplicated by `will_wake` only: a starved allocator's entries accumulated until the next free, and a graph waiter's for the graph's whole life.
 - **Lazy custom executors.** `take_handback`'s eager credit is taken under the async head's lock. In theory a custom executor with lazy async heads (wake batch above 1, timed park) and a no-timeout subscriber can lose one wakeup after a handback. The built-in executors cannot.
 - **Missing API.** `AsyncEmitter<Buf>::alloc` (a processor can own a pool instead) and `Sink<SharedBlock<T>>` for inlets (`Inlet::send_shared` covers it).
-- **Verification limits.** Loom covers the queue, pool, bias, departure and handoff protocols (29 models: 24 in `queue.rs`, 2 of them for the bias and 2 for the test-only park hook, and 5 in `pool.rs`; the loom command also runs v0.2's 4 ring models, 33 in all). The pipe-side lock handover through `parking_lot` and the full handback chain are covered only by stress tests and ASan. The `membarrier` fallback, a SeqCst fence per push, is correct by construction but its cost was not measured, because this machine has `membarrier`.
+- **Verification limits.** Loom covers the queue, pool, bias, departure and handoff protocols (30 models: 24 in `queue.rs`, 2 of them for the bias and 2 for the test-only park hook, and 6 in `pool.rs`; the loom command also runs v0.2's 4 ring models, 34 in all). The pipe-side lock handover through `parking_lot` and the full handback chain are covered only by stress tests and ASan. The `membarrier` fallback, a SeqCst fence per push, is correct by construction but its cost was not measured, because this machine has `membarrier`.
   - Miri (§3.3, item 9) checks the unsafe code and the atomics on every path the tests reach, under both aliasing models and, for the lib and pool tests, 8 schedule seeds. Its gaps:
     - It runs the portable fence path, so the `membarrier` path is checked by neither Miri nor loom.
     - Many tests run smaller under Miri (`flow_requirements` with 10× fewer blocks).
