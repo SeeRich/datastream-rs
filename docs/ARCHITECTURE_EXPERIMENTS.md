@@ -1390,26 +1390,32 @@ A review of `src/flow`'s unsafe code (93 production sites, about 1.5% of its lin
 
 Not built: the AsyncHead self-borrow and AsyncEmitter (async heads only), and the `BlockAlloc` capability question (device memory leaves the crate).
 
-**Estimates against measurements** (Δ against HEAD; two figures where a group was run twice)
+**Estimates against measurements** (Δ against HEAD; several figures where a group was run more than once, including the rerun below)
 
 | Estimate | Measured | Verdict |
 |---|---|---|
 | inlet lock: transport × 1, −25 to −50% | −39.5% and −43.9%. In 7 plain rounds HEAD ran 34.3–55.3 Mblk/s and inlet-lock 23.5–24.5, so the rounds do not overlap. | **About −40 to −45%: the upper half of the range.** The noise rule cannot call it real, because HEAD's own spread is 44–55%. |
 | slots: transport × 1, −40 to −55% | rwlock −21.7% and −43.2%, bimodal (17.9–34.0 per round); hybrid −45.3% and −49.4% | **In range** for the hybrid. The RwLock lands anywhere from −22% to −43%. |
 | slots: transport × 4, −30 to −75% | rwlock −27.8% (noise, ±33); hybrid −34.1% (real) | **At the low end**, about −28 to −34%. |
-| slots: 4 KiB reads × 1, −3 to −8% | rwlock −4.1% (noise, ±13) | In range, not resolved. The hybrid's −19.0% is code placement, not the slots (below). |
-| slots: 4 KiB reads × 4, −5 to −25% | rwlock −6.8% (noise, ±18) | Low end, not resolved. |
+| slots: 4 KiB reads × 1, −3 to −8% | rwlock −4.1%, −6.7% and −8.7% (all noise) | **In range, at its upper end**, never resolved. The hybrid loses 17–20% (real in two of three runs). |
+| slots: 4 KiB reads × 4, −5 to −25% | rwlock −6.8%, −11.9% and −9.4% (all noise) | **Low end**, not resolved. |
 | pool: about −11% at 4 KiB × 4 | −7.2% and −7.5% (noise, ±92 and ±31) | Slightly smaller, not resolved. Both runs agree. |
 
-**The 3% read gate** (§9)
-- **inlet-lock passes**: +3.4%, +1.1% and −0.0%, all within noise. The lock is on the producer's side only.
-- **slots-rwlock: not met, read strictly.** 64 KiB × 4 passes at +1.3%. At 4 KiB the point estimates are −4.1% (× 1) and −6.8% (× 4): outside 3%, and within noise (as with §9.3's run B).
-- **slots-hybrid and all-safe: not decided by this run.** Their 4 KiB read rows measure where the read kernel landed.
-  - The read kernel (`common::sum`) is the same instruction stream in all six binaries.
-  - In slots-hybrid and all-safe it starts 16 bytes lower against a 32-byte boundary than in the other four. The macro-fused `cmp`/`jne` that closes its main loop then crosses a 32-byte boundary (0xa48a0 in slots-hybrid). It does not cross in HEAD, inlet-lock or slots-rwlock.
-  - On this Coffee Lake CPU, the JCC-erratum microcode keeps a loop whose branch crosses such a boundary out of the decoded-µop cache.
-  - The rows bound by the kernel (4 KiB, cache-resident) lose 10–19% in exactly those two binaries. The 64 KiB rows, bound by DRAM, are unchanged.
-  - This is inferred from the disassembly. The machine has no performance counters (§11), so the µop-cache misses themselves were not counted.
+**The 3% read gate** (§9). The 4 KiB read rows were run three times: in the first run, and twice in the rerun with branch alignment pinned (below).
+- **inlet-lock passes.** Its read rows scatter on both sides of zero, from −3.8% to +3.4% at 4 KiB and +1.3% and −0.0% at 64 KiB, all within noise. The lock is on the producer's side only.
+- **slots-rwlock: not met, read strictly.**
+  - 64 KiB × 4 passes (+1.3% and +4.1%).
+  - At 4 KiB every point estimate is negative and outside 3%: −4.1%, −6.7% and −8.7% at × 1, and −6.8%, −11.9% and −9.4% at × 4.
+  - The noise rule resolves none of them (as with §9.3's run B).
+- **slots-hybrid fails at 4 KiB × 1.**
+  - It measured −19.0%, −16.8% and −19.8%; the first and last are real.
+  - At × 4 it measured −13.7%, −11.2% and −10.3%, all noise.
+  - all-safe matches it: −19.2%, −17.0% and −20.3% at × 1.
+- **The cause is not code placement.** The first run's binaries suggested it might be:
+  - Their read kernel (`common::sum`) is the same instruction stream everywhere. In slots-hybrid and all-safe it starts 16 bytes lower against a 32-byte boundary than in the other builds.
+  - So the macro-fused `cmp`/`jne` that closes its main loop crosses a boundary (0xa48a0 in slots-hybrid).
+  - On this Coffee Lake CPU, the JCC-erratum microcode keeps such a loop out of the decoded-µop cache, and those were the two binaries that lost at 4 KiB.
+  - The rerun rules this out. With branch alignment pinned, the kernel is byte-identical and 32-byte aligned in all six builds, no jump in it crosses or ends on a boundary, and the hybrid still loses 17–20%.
 
 Every table below lists the median (min–max spread) of 5 interleaved rounds, or 11 where marked. The threshold is max(3%, 2 × the larger spread). Transport is source Mblk/s and the chain ns per block per stage (lower is better); the other rows are unique GB/s. ✘ marks a real loss.
 
@@ -1461,14 +1467,15 @@ Every table below lists the median (min–max spread) of 5 interleaved rounds, o
 | transport 4 KiB × 8 | 20.61 (16.4%) | 13.51 (11.9%) | −34.4% (±33) | real ✘ |
 | writing source 4 KiB × 4, alloc | 20.27 (12.6%) | 14.85 (4.6%) | −26.7% (±25) | real ✘ |
 | writing source 4 KiB × 4, recycle | 21.31 (4.1%) | 16.78 (11.1%) | −21.3% (±22) | noise |
-| reads 4 KiB × 1 | 25.11 (6.7%) | 20.33 (2.7%) | −19.0% (±13) | real ✘, but code placement (above) |
-| reads 4 KiB × 4 | 23.16 (9.0%) | 19.99 (10.6%) | −13.7% (±21) | noise; code placement |
+| reads 4 KiB × 1 | 25.11 (6.7%) | 20.33 (2.7%) | −19.0% (±13) | real ✘ |
+| reads 4 KiB × 4 | 23.16 (9.0%) | 19.99 (10.6%) | −13.7% (±21) | noise |
 | reads 64 KiB × 4 | 25.54 (8.7%) | 25.52 (2.2%) | −0.1% (±17) | noise |
 
 - **No better than the RwLock.** On every transport and writing-source row the hybrid is within noise of slots-rwlock, though it takes 2 locked RMWs per item where the RwLock takes 4.
   - In HEAD the producer writes a known-empty slot with a plain store, which retires into the store buffer without waiting for the line that the consumer last wrote (module docs, "Owned runs and reclaim").
   - Both safe variants write it with a locked instruction (the RwLock's `cmpxchg`, the cell's `xchg`), which waits for that line to arrive from the consumer's cache.
   - That wait, paid once per item in both, may matter more than the RMW count. Without counters this was not confirmed.
+- **Worse than the RwLock on 4 KiB × 1 reads**, by 11–16% in each of three runs, with the same read kernel. Its take is one `xchg` where the RwLock's takes three operations, so the extra cost is somewhere these measurements do not show.
 
 **pool-arc-mutex**
 
@@ -1494,20 +1501,36 @@ Every table below lists the median (min–max spread) of 5 interleaved rounds, o
 | chain S=1, batch 64 | 12.5 (1.6%) | 13.3 (2.3%) | +6.4% (±5) | real ✘ |
 | writing source 4 KiB × 4, alloc | 20.27 (12.6%) | 14.17 (4.6%) | −30.1% (±25) | real ✘ |
 | writing source 4 KiB × 4, recycle | 21.31 (4.1%) | 15.36 (7.2%) | −27.9% (±14) | real ✘ |
-| reads 4 KiB × 1 | 25.11 (6.7%) | 20.28 (2.9%) | −19.2% (±13) | real ✘, but code placement (above) |
-| reads 4 KiB × 4 | 23.16 (9.0%) | 20.78 (19.4%) | −10.3% (±39) | noise; code placement |
+| reads 4 KiB × 1 | 25.11 (6.7%) | 20.28 (2.9%) | −19.2% (±13) | real ✘ |
+| reads 4 KiB × 4 | 23.16 (9.0%) | 20.78 (19.4%) | −10.3% (±39) | noise |
 | reads 64 KiB × 4 | 25.54 (8.7%) | 25.93 (6.0%) | +1.5% (±17) | noise |
 | pool source 4 KiB × 1 | 19.10 (8.0%) | 15.23 (8.3%) | −20.3% (±17) | real ✘ |
 | pool source 4 KiB × 4 | 18.10 (46.1%) | 13.42 (3.5%) | −25.9% (±92) | noise |
 | pool source 4 KiB × 4, 11 rounds | 18.34 (15.5%) | 13.53 (18.5%) | −26.2% (±37) | noise |
 | pool source 64 KiB × 4 | 29.16 (4.8%) | 27.95 (10.3%) | −4.1% (±21) | noise |
 
+**Rerun with branch alignment pinned** (2026-12-08). All six variants were rebuilt with `-C llvm-args=-x86-branches-within-32B-boundaries` added to the build flags, and timed with the standard `interleave.sh`. Raw results: [`bench/exp/safe-ab-aligned-2026-12-08.txt`](../bench/exp/safe-ab-aligned-2026-12-08.txt). Each cell is Δ against HEAD, built the same way.
+
+| Row | HEAD | inlet-lock | slots-rwlock | slots-hybrid | all-safe |
+|---|---|---|---|---|---|
+| transport 4 KiB × 4 | 25.79 (10.7%) | −21.4% (±21) ✘ | −32.5% (±21) ✘ | −32.6% (±32) ✘ | −55.8% (±21) ✘ |
+| transport 4 KiB × 8 | 19.65 (3.1%) | −7.8% (±12) | −21.9% (±14) ✘ | −20.7% (±43) | −42.6% (±96) |
+| reads 4 KiB × 1 | 24.07 (13.9%) | +3.2% (±28) | −6.7% (±28) | −16.8% (±28) | −17.0% (±28) |
+| reads 4 KiB × 1, 11 rounds | 25.06 (5.0%) | −3.8% (±24) | −8.7% (±19) | −19.8% (±17) ✘ | −20.3% (±21) |
+| reads 4 KiB × 4 | 22.36 (10.0%) | +3.0% (±20) | −11.9% (±22) | −11.2% (±20) | −8.6% (±20) |
+| reads 4 KiB × 4, 11 rounds | 22.37 (6.9%) | +2.9% (±19) | −9.4% (±27) | −10.3% (±28) | −11.0% (±32) |
+| reads 64 KiB × 4 | 24.62 (7.6%) | +1.3% (±15) | +4.1% (±15) | +3.0% (±15) | −0.2% (±20) |
+
+✘ marks a real loss; the other cells are noise.
+- **The read kernel is identical.** [`experiments/jcc_branches.py`](../experiments/jcc_branches.py) found no jump in it crossing or ending on a 32-byte boundary in any of the six builds. The kernel is byte-identical in all six, padding included, and starts on a 32-byte boundary in each.
+- **Transport agrees with the first run.** The RwLock and the hybrid lose 21–33% at × 4 and × 8, and all-safe 43–56%. The inlet lock's × 4 row (−21.4%, just real) is larger than the first run's −12.1% (noise); the two runs bracket its cost there.
+
 **What it adds up to.** At 4 KiB, a strictly safe hot path loses:
 - 44–64% of transport;
 - 28–30% of a writing source and 20–26% of a BlockPool source;
 - 72% of a fused chain at batch 1. At batch 64 it loses 6%.
 
-The 64 KiB rows are within noise everywhere. Of the read rows that the gate covers, only the inlet lock is clearly free. The slot locks may cost 4–7% at 4 KiB, which is near the gate and not resolved here.
+The 64 KiB rows are within noise everywhere. Of the read rows that the gate covers, only the inlet lock is free. The RwLock slots cost 4–12% at 4 KiB (point estimates over three runs, none resolved), and the hybrid slots 17–20% at 4 KiB × 1.
 
 **How the run was made**
 - **Quiet guard.** The run used a scratch copy of `experiments/interleave.sh` whose activity check ignores stopped processes. Just before the run, a Miri campaign was paused with SIGSTOP (64 processes in state T, 0% CPU). It was then killed at 09:07, about when the run started (09:07:30), so a paused process could not have held the guard either way. Otherwise the guard was unchanged:
@@ -1516,7 +1539,10 @@ The 64 KiB rows are within noise everywhere. Of the read rows that the gate cove
   - no group was discarded or rerun.
 - **Load.** The 1-minute load average was 4.60 at the start, still falling after the campaign stopped. The CPU was idle.
 - **Reruns.** The two groups whose HEAD spread was widest were rerun at 11 rounds (marked). Transport × 1's per-round values come from 7 more plain round-robin rounds without the guard, at a load of 1.6. Both are at the end of the raw file.
-- **Codegen.** `vpgather` count in the read kernel is 0 in all six binaries.
+- **Codegen.** `vpgather` count in the read kernel is 0 in all six binaries of both runs.
+- **The rerun** (2026-12-08) used separate builds (`SUFFIX=-al`) and the standard `interleave.sh`.
+  - The 1-minute load average was 8.98 at the start, falling after the build. The CPU was idle.
+  - The guard caught foreign load above 1.5 cores twice (another build, then a browser) and reran those groups. The groups kept were clean.
 - **Verification.** Each variant passes the release suites (`cargo test --release --features flow,tokio,futures`). Beyond that:
   - The loom models were not adapted. inlet-lock deletes the two bias models, and the slot and pool variants' `cfg(loom)` code was not built.
   - Miri was not run on the variants.
@@ -1637,8 +1663,8 @@ At its default size (2 × 200,000 × 16 KiB) the demo passes every check in both
 
 **From the strictly safe variants (§9.5):**
 - **A `#![forbid(unsafe_code)]` hot path would cost**, at 4 KiB, 44–64% of transport, 28–30% of a writing source, 20–26% of a BlockPool source and 72% of a fused chain at batch 1. Those figures come from three safe rewrites behind the same API. The inlet's lock alone is about 10 ns per push. The 64 KiB rows are within noise.
-- **Unresolved:** whether the slot locks cost 4–7% on 4 KiB reads (point estimates inside the noise), and why the swap-based hybrid slot is no faster than an RwLock.
-- **The read rows of slots-hybrid and all-safe measure code placement.** Their read kernel's loop branch crosses a 32-byte boundary (JCC erratum). Rerunning them needs branch alignment pinned in every build, for example with `-C llvm-args=-x86-branches-within-32B-boundaries` (not tried).
+- **The swap-based hybrid slot fails the read gate.** It loses 17–20% on 4 KiB × 1 reads, with branch alignment pinned and the read kernel identical in every build. Why it is slower than an RwLock there, and no faster on transport, is not known.
+- **Unresolved:** whether the RwLock slots' 4–12% on 4 KiB reads is real. It was negative in all three runs, and never outside the noise.
 
 **Not measured:**
 - 8 and 16 KiB blocks beyond reads (and 8 KiB writing sources): transport, runtime edits and the lossy tap were measured at 4 KiB only; the async head, pools and devices at 4 and 64 KiB;
@@ -1686,6 +1712,9 @@ experiments/interleave.sh 5 "$ES --mode stress --kinds fused --edits 1 --rate 0.
 # first (NOBUILD=1 reuses them), then about 2.5 minutes of timing.
 experiments/run_safe_ab.sh | tee bench/exp/safe-ab-$(date +%F).txt
 experiments/safe_ab_tables.py bench/exp/safe-ab-$(date +%F).txt
+# §9.5's rerun with branch alignment pinned (separate builds in target/safe-ab-*-al)
+SUFFIX=-al EXTRA_RUSTFLAGS="-C llvm-args=-x86-branches-within-32B-boundaries" \
+  ONLY='^(reads|transport: 4 KiB x [48])' experiments/run_safe_ab.sh | tee bench/exp/safe-ab-aligned-$(date +%F).txt
 
 # One interleaved comparison (FOREIGN_MAX=cores sets the foreign-CPU limit, default 1.5)
 experiments/interleave.sh 5 'cmd A' 'cmd B'

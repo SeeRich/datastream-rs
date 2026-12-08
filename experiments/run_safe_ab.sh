@@ -18,12 +18,18 @@
 # BUILD_ONLY=1 stops after building.
 # Every group runs through experiments/interleave.sh (quiet guard and foreign-CPU sampler on);
 # INTERLEAVE=path overrides it (the 2026-12-07 run used a copy that ignores stopped processes, §9.5).
+# SUFFIX=x builds into target/safe-ab-<name>x instead, EXTRA_RUSTFLAGS adds to the build's flags,
+# and ONLY=regex runs only the groups whose titles match it.
 #
 #   experiments/run_safe_ab.sh | tee bench/exp/safe-ab-$(date +%F).txt
+#   # §9.5's rerun with the branches of every build kept clear of 32-byte boundaries (JCC erratum):
+#   SUFFIX=-al EXTRA_RUSTFLAGS="-C llvm-args=-x86-branches-within-32B-boundaries" \
+#     ONLY='^(reads|transport: 4 KiB x [48])' experiments/run_safe_ab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
 BASE=${BASE:-4ef140d}
 ROUNDS=${ROUNDS:-5}
+SUFFIX=${SUFFIX:-}
 P=experiments/safe_variants
 
 declare -A PATCHES=(
@@ -36,7 +42,7 @@ declare -A PATCHES=(
 )
 
 build() {
-  local name=$1 src=target/safe-src/$1
+  local name=$1 src=target/safe-src/$1$SUFFIX
   rm -rf "$src" && mkdir -p "$src"
   git archive "$BASE" | tar -x -C "$src" || return 1
   # The same dependency versions in every build.
@@ -44,7 +50,8 @@ build() {
   for p in ${PATCHES[$name]}; do
     patch -s -p1 -d "$src" < "$P/$p.patch" || return 1
   done
-  (cd "$src" && CARGO_TARGET_DIR="$OLDPWD/target/safe-ab-$name" RUSTFLAGS="-C target-cpu=native" \
+  (cd "$src" && CARGO_TARGET_DIR="$OLDPWD/target/safe-ab-$name$SUFFIX" \
+    RUSTFLAGS="-C target-cpu=native${EXTRA_RUSTFLAGS:+ $EXTRA_RUSTFLAGS}" \
     cargo build --release -q --features tokio \
     --example flow_throughput --example flow_chain --example flow_pool_source)
 }
@@ -55,24 +62,28 @@ if [[ ${NOBUILD:-0} != 1 ]]; then
   done
 fi
 [[ ${BUILD_ONLY:-0} == 1 ]] && exit 0
-H=target/safe-ab-head/release/examples
-I=target/safe-ab-inlet/release/examples
-A=target/safe-ab-slots-a/release/examples
-B=target/safe-ab-slots-b/release/examples
-PL=target/safe-ab-pool/release/examples
-S=target/safe-ab-all/release/examples
+H=target/safe-ab-head$SUFFIX/release/examples
+I=target/safe-ab-inlet$SUFFIX/release/examples
+A=target/safe-ab-slots-a$SUFFIX/release/examples
+B=target/safe-ab-slots-b$SUFFIX/release/examples
+PL=target/safe-ab-pool$SUFFIX/release/examples
+S=target/safe-ab-all$SUFFIX/release/examples
 
 for d in "$H" "$I" "$A" "$B" "$PL" "$S"; do
   n=$(objdump -d --no-show-raw-insn "$d/flow_throughput" | awk '/6common3sum>:$/{f=1} f&&/^$/{f=0} f' | grep -c vpgather || true)
   echo "# codegen $d/flow_throughput: vpgather in the read kernel = $n (must be 0)"
+  objdump -d "$d/flow_throughput" | awk '/6common3sum>:$/{f=1} f&&/^$/{f=0} f' |
+    python3 experiments/jcc_branches.py --summary "# codegen $d/flow_throughput: read kernel"
 done
 echo "# safe-ab  $(date -u +%Y-%m-%dT%H:%MZ)  base $(git rev-parse --short "$BASE")  $(lscpu | sed -n 's/^Model name: *//p')"
 echo "# load: $(cut -d' ' -f1-3 /proc/loadavg); ROUNDS=$ROUNDS; quiet guard on (FOREIGN_MAX=${FOREIGN_MAX:-1.5})"
+echo "# build: SUFFIX='$SUFFIX' EXTRA_RUSTFLAGS='${EXTRA_RUSTFLAGS:-}' ONLY='${ONLY:-}'"
 
 failed=0
 group() {
   local title=$1
   shift
+  [[ -n ${ONLY:-} && ! $title =~ $ONLY ]] && return 0
   printf '\n## %s\n' "$title"
   "${INTERLEAVE:-experiments/interleave.sh}" "$ROUNDS" "$@" || {
     echo "!! group failed (exit $?): $title"

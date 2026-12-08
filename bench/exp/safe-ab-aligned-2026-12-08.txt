@@ -1,0 +1,73 @@
+# codegen target/safe-ab-head-al/release/examples/flow_throughput: vpgather in the read kernel = 0 (must be 0)
+# codegen target/safe-ab-head-al/release/examples/flow_throughput: read kernel: 11 jumps, 0 crossing or ending on a 32-byte boundary (0 of them backward)
+# codegen target/safe-ab-inlet-al/release/examples/flow_throughput: vpgather in the read kernel = 0 (must be 0)
+# codegen target/safe-ab-inlet-al/release/examples/flow_throughput: read kernel: 11 jumps, 0 crossing or ending on a 32-byte boundary (0 of them backward)
+# codegen target/safe-ab-slots-a-al/release/examples/flow_throughput: vpgather in the read kernel = 0 (must be 0)
+# codegen target/safe-ab-slots-a-al/release/examples/flow_throughput: read kernel: 11 jumps, 0 crossing or ending on a 32-byte boundary (0 of them backward)
+# codegen target/safe-ab-slots-b-al/release/examples/flow_throughput: vpgather in the read kernel = 0 (must be 0)
+# codegen target/safe-ab-slots-b-al/release/examples/flow_throughput: read kernel: 11 jumps, 0 crossing or ending on a 32-byte boundary (0 of them backward)
+# codegen target/safe-ab-pool-al/release/examples/flow_throughput: vpgather in the read kernel = 0 (must be 0)
+# codegen target/safe-ab-pool-al/release/examples/flow_throughput: read kernel: 11 jumps, 0 crossing or ending on a 32-byte boundary (0 of them backward)
+# codegen target/safe-ab-all-al/release/examples/flow_throughput: vpgather in the read kernel = 0 (must be 0)
+# codegen target/safe-ab-all-al/release/examples/flow_throughput: read kernel: 11 jumps, 0 crossing or ending on a 32-byte boundary (0 of them backward)
+# safe-ab  2026-12-08T10:48Z  base 4ef140d  Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz
+# load: 8.98 3.98 1.58; ROUNDS=5; quiet guard on (FOREIGN_MAX=1.5)
+# build: SUFFIX='-al' EXTRA_RUSTFLAGS='-C llvm-args=-x86-branches-within-32B-boundaries' ONLY='^(reads|transport: 4 KiB x [48])'
+
+## transport: 4 KiB x 4, --noread (HEAD, inlet-lock, slots-rwlock, slots-hybrid, all-safe)
+consumers=4  block=4096   depth=1024  src=  25.79 Mblk/s  unique= 105.65 GB/s  aggregate= 422.61 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=34  spread=10.7%
+consumers=4  block=4096   depth=1024  src=  20.27 Mblk/s  unique=  83.03 GB/s  aggregate= 332.10 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=1 wakes=5  spread=6.0%
+consumers=4  block=4096   depth=1024  src=  17.42 Mblk/s  unique=  71.37 GB/s  aggregate= 285.48 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=0 wakes=16  spread=10.4%
+consumers=4  block=4096   depth=1024  src=  17.37 Mblk/s  unique=  71.17 GB/s  aggregate= 284.66 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=15  spread=16.1%
+consumers=4  block=4096   depth=1024  src=  11.39 Mblk/s  unique=  46.65 GB/s  aggregate= 186.60 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=0 wakes=18  spread=4.1%
+
+## transport: 4 KiB x 8, --noread (HEAD, inlet-lock, slots-rwlock, slots-hybrid, all-safe)
+consumers=8  block=4096   depth=1024  src=  19.65 Mblk/s  unique=  80.48 GB/s  aggregate= 643.80 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=31  spread=3.1%
+consumers=8  block=4096   depth=1024  src=  18.12 Mblk/s  unique=  74.23 GB/s  aggregate= 593.84 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=5 wakes=44  spread=6.2%
+consumers=8  block=4096   depth=1024  src=  15.34 Mblk/s  unique=  62.83 GB/s  aggregate= 502.65 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=1 wakes=10  spread=7.2%
+consumers=8  block=4096   depth=1024  src=  15.59 Mblk/s  unique=  63.85 GB/s  aggregate= 510.78 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=52 wakes=438  spread=21.6%
+consumers=8  block=4096   depth=1024  src=  11.28 Mblk/s  unique=  46.22 GB/s  aggregate= 369.75 GB/s  ceiling=n/a eff=n/a  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=10 wakes=97  spread=48.2%
+
+## reads: 4 KiB x 1 (HEAD, inlet-lock, slots-rwlock, slots-hybrid, all-safe)
+consumers=1  block=4096   depth=1024  src=   5.88 Mblk/s  unique=  24.07 GB/s  aggregate=  24.07 GB/s  ceiling=29.8 eff=81%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=1 wakes=0  spread=13.9%
+consumers=1  block=4096   depth=1024  src=   6.07 Mblk/s  unique=  24.85 GB/s  aggregate=  24.85 GB/s  ceiling=29.3 eff=85%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=0  spread=3.2%
+consumers=1  block=4096   depth=1024  src=   5.48 Mblk/s  unique=  22.46 GB/s  aggregate=  22.46 GB/s  ceiling=28.7 eff=78%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=0  spread=8.3%
+consumers=1  block=4096   depth=1024  src=   4.89 Mblk/s  unique=  20.02 GB/s  aggregate=  20.02 GB/s  ceiling=26.4 eff=76%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=4 wakes=0  spread=3.1%
+consumers=1  block=4096   depth=1024  src=   4.88 Mblk/s  unique=  19.98 GB/s  aggregate=  19.98 GB/s  ceiling=28.5 eff=70%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=0  spread=3.5%
+
+## reads: 4 KiB x 4 (HEAD, inlet-lock, slots-rwlock, slots-hybrid, all-safe)
+consumers=4  block=4096   depth=1024  src=   5.46 Mblk/s  unique=  22.36 GB/s  aggregate=  89.43 GB/s  ceiling=28.4 eff=79%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=6 wakes=3  spread=10.0%
+consumers=4  block=4096   depth=1024  src=   5.62 Mblk/s  unique=  23.04 GB/s  aggregate=  92.16 GB/s  ceiling=28.8 eff=80%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=9 wakes=4  spread=6.0%
+consumers=4  block=4096   depth=1024  src=   4.81 Mblk/s  unique=  19.69 GB/s  aggregate=  78.77 GB/s  ceiling=29.5 eff=67%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=3 wakes=5  spread=10.9%
+consumers=4  block=4096   depth=1024  src=   4.85 Mblk/s  unique=  19.85 GB/s  aggregate=  79.41 GB/s  ceiling=28.8 eff=69%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=24 wakes=17  spread=4.5%
+consumers=4  block=4096   depth=1024  src=   4.99 Mblk/s  unique=  20.43 GB/s  aggregate=  81.73 GB/s  ceiling=26.3 eff=78%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=17 wakes=11  spread=7.1%
+
+## reads: 64 KiB x 4 (HEAD, inlet-lock, slots-rwlock, slots-hybrid, all-safe)
+consumers=4  block=65536  depth=1024  src=   0.38 Mblk/s  unique=  24.62 GB/s  aggregate=  98.50 GB/s  ceiling=29.4 eff=84%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=311 wakes=0  spread=7.6%
+consumers=4  block=65536  depth=1024  src=   0.38 Mblk/s  unique=  24.95 GB/s  aggregate=  99.81 GB/s  ceiling=27.6 eff=90%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=307 wakes=0  spread=0.8%
+consumers=4  block=65536  depth=1024  src=   0.39 Mblk/s  unique=  25.62 GB/s  aggregate= 102.49 GB/s  ceiling=29.0 eff=88%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=298 wakes=0  spread=2.7%
+consumers=4  block=65536  depth=1024  src=   0.39 Mblk/s  unique=  25.36 GB/s  aggregate= 101.46 GB/s  ceiling=29.7 eff=85%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=301 wakes=0  spread=1.7%
+consumers=4  block=65536  depth=1024  src=   0.37 Mblk/s  unique=  24.56 GB/s  aggregate=  98.26 GB/s  ceiling=27.6 eff=89%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=312 wakes=0  spread=9.9%
+
+# done: 0 group(s) failed
+
+# rerun of the 4 KiB read rows at ROUNDS=11 (HEAD's spread was 10-14% above)
+# safe-ab  2026-12-08T10:50Z  base 4ef140d  Intel(R) Core(TM) i9-9900K CPU @ 3.60GHz
+# load: 3.75 4.22 2.04; ROUNDS=11; quiet guard on (FOREIGN_MAX=1.5)
+# build: SUFFIX='-al' EXTRA_RUSTFLAGS='-C llvm-args=-x86-branches-within-32B-boundaries' ONLY='^reads: 4 KiB'
+
+## reads: 4 KiB x 1, 11 rounds (HEAD, inlet-lock, slots-rwlock, slots-hybrid, all-safe)
+consumers=1  block=4096   depth=1024  src=   6.12 Mblk/s  unique=  25.06 GB/s  aggregate=  25.06 GB/s  ceiling=27.5 eff=91%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=5 wakes=0  spread=5.0%
+consumers=1  block=4096   depth=1024  src=   5.88 Mblk/s  unique=  24.10 GB/s  aggregate=  24.10 GB/s  ceiling=29.8 eff=81%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=0  spread=11.9%
+consumers=1  block=4096   depth=1024  src=   5.58 Mblk/s  unique=  22.88 GB/s  aggregate=  22.88 GB/s  ceiling=27.9 eff=82%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=4 wakes=0  spread=9.4%
+consumers=1  block=4096   depth=1024  src=   4.91 Mblk/s  unique=  20.10 GB/s  aggregate=  20.10 GB/s  ceiling=27.3 eff=74%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=1 wakes=0  spread=8.4%
+consumers=1  block=4096   depth=1024  src=   4.88 Mblk/s  unique=  19.97 GB/s  aggregate=  19.97 GB/s  ceiling=27.4 eff=73%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=5 wakes=0  spread=10.4%
+
+## reads: 4 KiB x 4, 11 rounds (HEAD, inlet-lock, slots-rwlock, slots-hybrid, all-safe)
+consumers=4  block=4096   depth=1024  src=   5.46 Mblk/s  unique=  22.37 GB/s  aggregate=  89.49 GB/s  ceiling=28.5 eff=79%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=4 wakes=0  spread=6.9%
+consumers=4  block=4096   depth=1024  src=   5.62 Mblk/s  unique=  23.01 GB/s  aggregate=  92.06 GB/s  ceiling=29.7 eff=77%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=2 wakes=0  spread=9.6%
+consumers=4  block=4096   depth=1024  src=   4.95 Mblk/s  unique=  20.26 GB/s  aggregate=  81.03 GB/s  ceiling=27.0 eff=75%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=6 wakes=6  spread=13.4%
+consumers=4  block=4096   depth=1024  src=   4.90 Mblk/s  unique=  20.06 GB/s  aggregate=  80.23 GB/s  ceiling=29.8 eff=67%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=7 wakes=9  spread=13.8%
+consumers=4  block=4096   depth=1024  src=   4.86 Mblk/s  unique=  19.90 GB/s  aggregate=  79.61 GB/s  ceiling=29.6 eff=67%  flow exec=threads hwm=1024blk block { batch: 64, timeout: 1ms } source=pool owned=true waits=120 wakes=21  spread=16.1%
+
+# done: 0 group(s) failed
