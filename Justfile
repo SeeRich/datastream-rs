@@ -30,7 +30,7 @@ fmt:
 # Check formatting, lints and documentation
 lint:
     cargo fmt --all --check
-    cargo clippy --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 # What CI runs on Linux

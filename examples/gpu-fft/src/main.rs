@@ -134,7 +134,7 @@ impl Stage for Fft {
             TensorHandle::new_contiguous(vec![BATCH, SIZE], handle, float)
         };
         let (re, im) = (upload(&batch.re), upload(&batch.im));
-        let (re, im) = cfft(&self.gpu, re, im, 1, float, FftMode::Forward);
+        let (re, im) = cfft(self.gpu, re, im, 1, float, FftMode::Forward);
         // Submits everything recorded so far. The result is only waited for in `collect`.
         let readback = self.gpu.read_async(vec![re.handle, im.handle]);
         self.pending.push_back((batch.first, Box::pin(readback)));
@@ -164,9 +164,9 @@ impl Stage for Check {
     type Out = ();
 
     fn process(&mut self, spectra: Block<Batch>, _: &mut Output<()>) -> Result {
-        let re: &[f32] = bytemuck::cast_slice(&spectra.re);
-        let im: &[f32] = bytemuck::cast_slice(&spectra.im);
-        for (i, (re, im)) in re.chunks_exact(SIZE).zip(im.chunks_exact(SIZE)).enumerate() {
+        let re: &[[f32; SIZE]] = bytemuck::cast_slice(&spectra.re);
+        let im: &[[f32; SIZE]] = bytemuck::cast_slice(&spectra.im);
+        for (i, (re, im)) in re.iter().zip(im).enumerate() {
             let power = re.iter().zip(im).map(|(re, im)| re * re + im * im);
             let peak = power.enumerate().max_by(|a, b| a.1.total_cmp(&b.1));
             let expected = tone_bin(spectra.first + i);
