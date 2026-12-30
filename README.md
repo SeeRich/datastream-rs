@@ -1,146 +1,221 @@
 # datastream-rs
 
-A typed, block-based push pipeline.
+Block-based streaming pipelines on plain threads, editable while they run.
+
+- **A graph of stages.** Each stage runs on its own OS thread, or inline on the thread of the stage
+  before it. There is no async runtime and nothing to configure.
+- **Live edits.** Insert, remove, replace, connect or disconnect stages while blocks flow. No block
+  is lost, duplicated or reordered.
+- **Typed.** Connecting a stage to one that expects other data does not compile.
+- **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`. It depends on
+  [`rtrb`](https://crates.io/crates/rtrb) for the queues and
+  [`crossbeam-utils`](https://crates.io/crates/crossbeam-utils).
+
+[cppdatastream](https://github.com/SeeRich/cppdatastream) is the same library for C++.
 
 ```rust
-use datastream_rs::{BufferOptions, DataStream, Emitter, Input, Processor, ThreadedBuffer, Upstream};
+use datastream_rs::{map, source_fn, Block, Flow, Output, Pipeline, Result, Stage};
 
-struct Scale(f32);
-impl Processor for Scale {
+/// Adds up everything it receives.
+#[derive(Default)]
+struct Sum(f64);
+
+impl Stage for Sum {
     type In = Vec<f32>;
-    type Out = Vec<f32>;
-    fn process(&mut self, input: Input<'_, Vec<f32>>, out: &mut Emitter<'_, Vec<f32>>) {
-        let mut block = input.into_writable(); // copies only if another stage still holds it
-        block.iter_mut().for_each(|x| *x *= self.0);
-        out.emit_writable(block);
+    type Out = ();
+
+    fn process(&mut self, block: Block<Vec<f32>>, _out: &mut Output<()>) -> Result {
+        self.0 += block.iter().map(|&x| f64::from(x)).sum::<f64>();
+        Ok(())
     }
 }
 
-let source = DataStream::new(Scale(2.0));
-// Four threads, each receiving every block, read in place from one shared ring.
-for branch in ThreadedBuffer::broadcast(&source, 4, BufferOptions::default()) {
-    branch.connect(&DataStream::new(/* your sink */));
+fn main() -> Result {
+    let pipeline = Pipeline::new();
+
+    let mut blocks = 0;
+    let ones = pipeline.source("ones", source_fn(move |out: &mut Output<Vec<f32>>| {
+        out.push(vec![1.0; 4096]);
+        blocks += 1;
+        Ok(if blocks < 100 { Flow::Continue } else { Flow::End })
+    }));
+    let double = pipeline.stage("double", map(|mut block: Block<Vec<f32>>| {
+        block.make_mut().iter_mut().for_each(|x| *x *= 2.0);
+        block
+    }));
+    let sum = pipeline.stage("sum", Sum::default());
+
+    pipeline.connect(&ones, &double)?;
+    pipeline.connect(&double, &sum)?;
+    pipeline.start();
+    pipeline.wait()?;
+
+    assert_eq!(pipeline.with(&sum, |sum| sum.0)?, 2.0 * 4096.0 * 100.0);
+    Ok(())
 }
 ```
 
+## Use it in your project
+
+```toml
+[dependencies]
+datastream-rs = { git = "https://github.com/SeeRich/datastream-rs" }
+```
+
+It needs Rust 1.86. CI covers Linux, Windows and macOS.
+
 ## Concepts
 
-- **`Processor`**: one processing step with typed `In`/`Out`. `process` may emit zero, one or
-  many blocks; `finish` is called once at the end of the stream (no per-block EOF checks).
-- **`DataStream<P>`**: a processor wrapped as a stage. `a.connect(&b)` only compiles if `a`'s
-  output type is `b`'s input type. `processor()` gives access to a stage's state, e.g. results.
-- **`SharedBlock<T>` / `WritableBlock<T>`**: data is either shared and immutable, or owned by one
-  stage and mutable. `into_writable()` moves the data when you are the only holder and copies
-  otherwise; `try_into_writable()` never copies (use it to recycle buffers); `freeze()` shares a
-  writable block without copying.
-- **`ThreadedBuffer`**: a thread boundary. `broadcast(&upstream, n, options)` fans every block
-  out to `n` threads through a single lock-free ring: one write per block regardless of `n`,
-  and subscribers read blocks in place without touching reference counts. A block is dropped
-  soon after the last subscriber is done with it, so memory in flight follows how far the
-  subscribers actually lag, not the queue depth.
-- **`WaitStrategy`**: how idle threads wait. See the benchmark results below before changing it.
+**`Source`** and **`Stage`** are the traits you implement. A source's `produce` is called in a loop;
+a stage's `process` is called once per block. Both push any number of blocks to an `Output`.
+`finish` runs once at the end, and a stage's `idle` runs when the stream pauses, to push work that is
+still in flight. For simple cases there are `source_fn`, `map` and `sink`.
+
+**`Block<T>`** is a shared handle to the data. Every downstream stage gets the same block, not a
+copy. `make_mut` gives write access: for free if nobody else holds the block, which is always the
+case in a chain, and on a copy otherwise. A stage can never change what another one is reading.
+
+**`Pipeline`** owns the graph and its threads.
+
+| method                                      | effect                                                          |
+|---------------------------------------------|-----------------------------------------------------------------|
+| `source`, `stage`                           | add a node with a thread of its own                             |
+| `inline_stage`                              | add a stage that runs on its upstream's thread, without a queue |
+| `inlet`                                     | add an entry point that application threads push into           |
+| `connect`, `connect_with`                   | send the blocks of one node to another                          |
+| `insert`, `replace`, `remove`, `disconnect` | change the graph; `remove` also takes sources and inlets        |
+| `with`                                      | access the state of a stage or source between two blocks        |
+| `start`, `stop`, `wait`                     | run                                                             |
+| `snapshot`                                  | the graph with counters and queue levels, for monitoring        |
+
+**`Queue`** sits on every connection between two threads. `Queue::blocking(n)` makes the upstream
+wait when it is full; the default holds 64 blocks. `Queue::lossy(n)` drops blocks instead, so a slow
+display cannot hold up the stream:
+
+```rust,ignore
+pipeline.connect_with(&source, &display, Queue::lossy(8))?;
+```
+
+If a stage returns an error or panics, the pipeline stops and `wait` returns the error together with
+the name of the stage.
+
+### Thread or inline?
+
+A stage on its own thread runs in parallel with the others, which pays off as soon as it does a few
+microseconds of work per block. An inline stage costs about 10 ns per block but adds its work
+to the thread of its upstream. Make light stages inline and heavy ones threaded. Both kinds can be
+edited in the same way, but an inline stage can have only one upstream.
+
+### Editing a running pipeline
+
+```rust,ignore
+let gain = pipeline.stage("gain", Gain(0.5));
+pipeline.insert(&source, &gain, &sink)?;     // source -> gain -> sink
+pipeline.with(&gain, |gain| gain.0 = 0.25)?; // turn the knob
+let gain: Gain = pipeline.remove(&gain)?;    // source -> sink, and the stage is yours again
+```
+
+An edit pauses only the threads it concerns, at the end of their current blocks. Blocks that are
+queued for a removed stage are processed before it goes, and its `finish` pushes what it still
+holds. An edit that makes no sense, such as closing a loop, returns an `EditError` and changes
+nothing.
+
+`Pipeline` is `Sync`, so a GUI or control thread can edit it. Stage code cannot edit the pipeline it
+runs in, because it would wait for itself. It can call `stop` and `snapshot`, and use other pipelines.
+
+A stage that loses its last upstream waits for a new one. But if the stream of one of its upstreams
+has ended by then, it ends too, so connect the new upstream first. A source without connections keeps
+running until it is removed.
+
+Handles carry the type of their stage. If the graph comes from a file or a GUI, box the stages:
+`Box<dyn Stage<In = X, Out = X>>` is a stage, too, and
+[`live_edit`](https://github.com/SeeRich/datastream-rs/blob/HEAD/examples/live_edit.rs) shows how to
+do that with a trait of your own. Names need not be unique. `id()` of a handle tells which node of a
+`snapshot` it is.
+
+### Start and end
+
+A pipeline runs once. `wait` returns when the streams of all sources and inlets have ended and every
+block has been processed. An inlet's stream ends when the `Inlet` is dropped, so do that before you
+wait. `stop` ends all of them. Before `start`, `wait` returns at once.
+
+## Examples
+
+`just` lists all commands. Without [just](https://just.systems), run what the `Justfile` says.
+
+| command                   | shows                                                                   |
+|---------------------------|-------------------------------------------------------------------------|
+| `just example quickstart` | the pipeline above                                                      |
+| `just example live_edit`  | rewiring a running pipeline from the keyboard (`--demo` plays a script) |
+| `just example udp_source` | a source that reads from a socket                                       |
+| `just example-gpu`        | FFTs on the GPU, through wgpu                                           |
+
+**Sockets.** A source has its own thread, so it can simply block in `recv`. It needs a timeout, so
+that stops and edits take effect while no data arrives, and it should put many datagrams into one
+block. [`udp_source`](https://github.com/SeeRich/datastream-rs/blob/HEAD/examples/udp_source.rs) does both. It speaks the same format as the C++ example
+of that name.
+
+**GPUs.** [`gpu-fft`](https://github.com/SeeRich/datastream-rs/blob/HEAD/examples/gpu-fft/src/main.rs) uses
+[cubek-fft](https://crates.io/crates/cubek-fft), from the authors of the Burn framework, on wgpu. It
+runs on Vulkan, Metal and DirectX. The stage keeps several submissions in flight and uses `idle` to
+push the last results when the stream pauses. Transfers to and from the GPU take far longer than one
+FFT, so for a single FFT a CPU is about as fast. It pays off when more of the processing stays on the
+GPU.
 
 ## Benchmarks
 
 ```sh
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example roofline          # machine limits
-RUSTFLAGS="-C target-cpu=native" cargo run --release --example throughput_monitor -- --help
-scripts/bench.sh bench/my-run.txt                                                 # full matrix
+just bench          # everything, about 40 s
+just bench transport
 ```
 
-`throughput_monitor` broadcasts blocks to N consumers that each read every byte. By default
-the blocks come from a pool larger than L3 and are never written, which isolates the consumer
-side; `--source alloc` and `--source recycle` make the producer write every block (see
-[below](#a-source-that-writes-its-blocks)). It reports **unique** throughput (distinct bytes/s) and **eff**, unique throughput as
-a fraction of one core's read speed. With broadcast, every consumer has to stream every byte
-through its own core, so one core's read speed is the ceiling, no matter how many consumers or
-how fast the memory bus is. To use the whole bus, split the data instead of broadcasting it.
+Medians on an Intel i9-9900K (8 cores) with Ubuntu 26.04 and Rust 1.101. The rates count each block once,
+however many consumers read it.
 
-Results on an i9-9900K (one core reads DRAM at ≈ 26.5 GB/s; all cores ≈ 44 GB/s), saved in
-[`bench/phase3.txt`](bench/phase3.txt). Unique GB/s, with efficiency against one core:
+|                                        |      1 consumer |     4 consumers |    8 consumers |
+|----------------------------------------|----------------:|----------------:|---------------:|
+| hand over 64-byte blocks, one per call | 18.8 M blocks/s |  5.3 M blocks/s | 2.6 M blocks/s |
+| hand over 64-byte blocks, 16 per call  | 40.4 M blocks/s | 13.2 M blocks/s | 6.7 M blocks/s |
+| read 4 KiB blocks                      |       44.0 GB/s |       31.3 GB/s |      10.9 GB/s |
+| read 64 KiB blocks                     |       48.6 GB/s |       41.7 GB/s |      32.1 GB/s |
+| write and read 4 KiB blocks            |        5.5 GB/s |        4.1 GB/s |                |
+| write and read 64 KiB blocks           |       19.8 GB/s |       25.7 GB/s |                |
 
-| block  | 1 consumer  | 2           | 4           | 8           |
-|--------|-------------|-------------|-------------|-------------|
-| 4 KiB  | 25.7 (96%)  | 23.9 (93%)  | 23.0 (86%)  | 18.8 (72%)  |
-| 8 KiB  | 26.4 (100%) | 24.5 (93%)  | 23.2 (88%)  | 19.9 (77%)  |
-| 64 KiB | 26.8 (100%) | 24.9 (92%)  | 23.6 (87%)  | 20.6 (77%)  |
+|                                         |                |
+|-----------------------------------------|---------------:|
+| one more inline stage                   | 9 ns per block |
+| wake a sleeping stage                   |          34 µs |
+| edit a running pipeline, inline stage   |         2.4 µs |
+| edit a running pipeline, threaded stage |         8.4 µs |
 
-Efficiency falls gradually as consumers are added, and by about the same amount at 4 KiB as at
-64 KiB, so it is not per-block overhead. The likely cause is that broadcast always moves at the
-pace of whichever consumer is slowest at that moment.
+What to take from this:
 
-Compared with v0.1, measured the same way (`bench/baseline.txt` against `bench/phase2.txt`,
-both taken with an earlier read loop that capped one core at 21 GB/s): 4 KiB × 4 consumers went
-from 9.3 to 17.8 GB/s, 8 KiB × 4 from 15.8 to 18.9, and transport alone from 1.3 to 10.3 M
-blocks/s. A synchronous chain went from 52 to 12 ns per stage.
+- Blocks of a few KiB or more make the cost of the library disappear behind the work on the data.
+- If blocks have to be tiny, push several per call of `produce`.
+- If a source allocates every block, the allocator matters more than the queues, because one thread
+  allocates what another one frees. With [mimalloc](https://crates.io/crates/mimalloc) as the global
+  allocator, "write and read 4 KiB" is about three times as fast.
 
-### A source that writes its blocks
-
-A real source writes every block it sends, and usually allocates it too; `--source alloc` and
-`--source recycle` measure that. Default depth, mimalloc, 4 consumers, unique GB/s (interleaved
-runs, median of 5):
-
-| block  | allocate each block | recycle buffers |
-|--------|---------------------|-----------------|
-| 4 KiB  | 16.5                | 18.6            |
-| 8 KiB  | 16.2                | 20.4            |
-| 64 KiB | 25.2                | 26.9            |
-
-- **The producer becomes the bottleneck.** It has to write every byte the consumers read, into
-  cache lines other cores have just read, so each write first has to take the line back.
-- **Blocks are freed as soon as every consumer has passed them**, not when their slot is reused
-  a whole ring later. Before this change, memory in flight was always depth × block size (64 MiB
-  for 64 KiB blocks), and large blocks ran at about half speed: 64 KiB went from 13 to 25 GB/s
-  without any tuning.
-- **Use a modern allocator in the application.** The library leaves that choice to you; the
-  examples use mimalloc. With the system allocator, allocating 4–8 KiB blocks was up to ~40%
-  slower.
-- **Recycling buffers is optional.** It gains up to ~25% for small blocks. Keep a clone of each
-  block you send; once [`try_into_writable`](src/datablock.rs) succeeds on the oldest clone,
-  every consumer is done with it and you own the buffer again (see `Blocks::next` in
-  `throughput_monitor`).
-
-The full matrix is in [`bench/phase5.txt`](bench/phase5.txt); it was recorded while the desktop
-was busy, so its absolute numbers run lower than the tables above.
-
-### Running alongside other work
-
-Broadcast is lockstep: the producer can only run as far ahead as the slowest consumer allows.
-If the machine has more runnable threads than cores, a preempted consumer stalls the whole
-pipeline, and each trip around the queue can cost a scheduler time slice. With 16 busy loops
-running beside 4 consumers, 4 KiB transport dropped from about 10 M to 0.27 M blocks/s, and
-real reads to about 1 GB/s. That is far worse than a fair share of the CPU. What helps:
-
-- **Reserve cores** for the pipeline (`taskset`, cgroup cpusets, `isolcpus`). This avoids the
-  problem entirely.
-- **A deeper queue** (`BufferOptions::depth`) means fewer trips around it: depth 8192 was 7×
-  faster than 1024 under that load. It only costs memory while consumers actually fall behind.
-- **Lowering the other work's priority** helped only partly (`nice 19` on the busy loops gave
-  1.3–2.2 M blocks/s).
-- Changing the wait strategy did not help.
-
-## Testing
+## Development
 
 ```sh
-cargo test
-# The broadcast ring is the only unsafe code. loom explores every interleaving of small
-# producer/subscriber models (within a preemption bound) and fails on any racy slot access:
-RUSTFLAGS="--cfg loom" cargo test --release --lib ring::loom_tests
+just test        # unit, integration and documentation tests
+just test-loom   # every interleaving of the sleep protocol, with loom
+just lint        # rustfmt, clippy, rustdoc
+just ci          # all of the above
 ```
 
-## Profiling
+### How it works
 
-`perf` needs access to performance counters. On many distros that is off by default:
-
-```sh
-sudo sysctl kernel.perf_event_paranoid=1     # until reboot
-perf record -g --call-graph dwarf target/release/examples/throughput_monitor
-perf report
-```
-
-On macOS: `cargo instruments --release --example throughput_monitor -t time`.
-
-## Features
-
-- `deadlock_detection`: enables parking_lot's deadlock detector. It adds measurable overhead to
-  every lock operation, so it is for debugging only.
+- A threaded stage and the inline stages behind it form a tree that one thread owns. A block passes
+  to an inline stage by a method call.
+- Between threads there is one bounded single-producer, single-consumer queue per connection, so
+  connecting and disconnecting never touches anybody else's queue.
+- Blocks change threads in groups of up to 16 while a stage is fast, and one by one if it takes more
+  than a microsecond per block. A source hands on its blocks after every call of `produce`.
+- A thread with nothing to do spins for a few microseconds and then sleeps until it is woken. There
+  are no timeouts, so an idle pipeline uses no CPU.
+- For an edit, the thread hands its tree to the editing thread at the end of a batch and gets it back
+  afterwards. The running path pays one relaxed atomic load for this.
+- When an edit moves a stream to another queue, the consumer empties the old one first. That keeps
+  the order.

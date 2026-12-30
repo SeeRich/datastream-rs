@@ -1,0 +1,18 @@
+# A package of its own, so that the library does not pull in the GPU dependencies.
+[package]
+name = "gpu-fft"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+datastream-rs = { path = "../.." }
+# FFT kernels on CubeCL, the compute layer of the Burn framework, here on top of wgpu.
+cubecl = { version = "0.11", default-features = false, features = ["std", "stdlib", "wgpu"] }
+cubek-fft = { version = "0.3", default-features = false, features = ["std"] }
+bytemuck = "1"
+num-complex = "0.4"
+pollster = "0.4"
+
+[lints.rust]
+unsafe_code = "forbid"
