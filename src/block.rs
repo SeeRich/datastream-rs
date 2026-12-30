@@ -36,23 +36,11 @@ impl<T> Block<T> {
         Arc::make_mut(&mut self.0)
     }
 
-    /// Takes the data out. Copies it if another handle to this block exists.
-    pub fn into_inner(self) -> T
-    where
-        T: Clone,
-    {
-        Arc::unwrap_or_clone(self.0)
-    }
-
-    /// Takes the data out if this is the only handle, and gives the block back otherwise. Never
-    /// copies; use it to reuse a buffer once every reader is done with it.
-    pub fn try_into_inner(self) -> Result<T, Self> {
+    /// Takes the data out if this is the only handle to the block, and gives the block back
+    /// otherwise. Never copies, so it is the way to reuse a buffer once every reader is done with it,
+    /// and to get at data that is not `Clone`.
+    pub fn try_take(self) -> Result<T, Self> {
         Arc::try_unwrap(self.0).map_err(Self)
-    }
-
-    /// True if both handles refer to the same block.
-    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Arc::ptr_eq(&a.0, &b.0)
     }
 }
 

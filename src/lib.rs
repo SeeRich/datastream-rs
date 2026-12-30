@@ -15,7 +15,5 @@ pub use pipeline::{
     SourceNode, Stopped, Upstream,
 };
 pub use queue::Queue;
-pub use stage::{
-    map, sink, source_fn, Error, Flow, Map, Output, Result, Sink, Source, SourceFn, Stage,
-};
+pub use stage::{map, sink, source_fn, Error, Flow, Output, Result, Source, Stage};
 pub use tree::NodeId;

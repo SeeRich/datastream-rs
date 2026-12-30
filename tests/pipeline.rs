@@ -535,7 +535,6 @@ fn a_source_can_push_what_it_still_holds_at_the_end() {
     impl Source for Last {
         type Out = u64;
         fn produce(&mut self, out: &mut Output<u64>) -> Result<Flow> {
-            assert!(out.is_connected());
             out.push(1);
             Ok(Flow::End)
         }
@@ -547,29 +546,12 @@ fn a_source_can_push_what_it_still_holds_at_the_end() {
     within(20, || {
         let p = Pipeline::new();
         let src = p.source("src", Last);
-        let probe = Probe::default();
-        let probe = p.stage("probe", probe);
-        p.connect(&src, &probe).unwrap();
+        let sink = p.stage("sink", Collect::default());
+        p.connect(&src, &sink).unwrap();
         p.start();
         p.wait().unwrap();
-        p.with(&probe, |s| {
-            assert_eq!((&s.0[..], s.1), (&[1, 2][..], false))
-        })
-        .unwrap();
+        assert_eq!(p.remove(&sink).unwrap().seen, [1, 2]);
     });
-
-    /// What it received, and whether it saw something connected.
-    #[derive(Default)]
-    struct Probe(Vec<u64>, bool);
-    impl Stage for Probe {
-        type In = u64;
-        type Out = ();
-        fn process(&mut self, block: Block<u64>, out: &mut Output<()>) -> Result {
-            self.0.push(*block);
-            self.1 |= out.is_connected();
-            Ok(())
-        }
-    }
 }
 
 #[test]
@@ -577,9 +559,9 @@ fn a_buffer_can_be_taken_back_once_every_reader_is_done() {
     let block = Block::new(vec![1, 2, 3]);
     let address = block.as_ptr();
     let reader = block.clone();
-    let block = block.try_into_inner().unwrap_err();
+    let block = block.try_take().unwrap_err();
     drop(reader);
-    let buffer = block.try_into_inner().unwrap();
+    let buffer = block.try_take().unwrap();
     assert_eq!(buffer.as_ptr(), address);
 }
 

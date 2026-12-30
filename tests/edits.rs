@@ -224,15 +224,12 @@ fn refused_edits_change_nothing() {
     });
 
     fn shape(p: &Pipeline) -> Vec<(String, String, Vec<String>)> {
-        let nodes = p.snapshot().nodes.into_iter();
+        let snapshot = p.snapshot();
+        let name = |id| snapshot.node(id).unwrap().name.clone();
+        let edges = |node: &NodeInfo| node.edges.iter().map(|edge| name(edge.to)).collect();
+        let nodes = snapshot.nodes.iter();
         nodes
-            .map(|n| {
-                (
-                    n.name,
-                    n.thread,
-                    n.edges.into_iter().map(|e| e.name).collect(),
-                )
-            })
+            .map(|node| (node.name.clone(), name(node.thread), edges(node)))
             .collect()
     }
 }
@@ -660,11 +657,14 @@ fn edits_keep_the_order_and_the_queues_of_connections() {
         p.connect_with(&input, &c, Queue::blocking(7)).unwrap();
         // The name of each downstream, the capacity of the queue, and whether it is lossy.
         let edges = |id: NodeId| -> Vec<(String, usize, bool)> {
-            let edges = p.snapshot().node(id).unwrap().edges.clone();
-            let queue = |edge: &EdgeInfo| edge.queue.unwrap();
+            let snapshot = p.snapshot();
+            let edges = snapshot.node(id).unwrap().edges.iter();
             edges
-                .into_iter()
-                .map(|edge| (edge.name.clone(), queue(&edge).capacity, queue(&edge).lossy))
+                .map(|edge| {
+                    let queue = edge.queue.unwrap();
+                    let name = snapshot.node(edge.to).unwrap().name.clone();
+                    (name, queue.capacity, queue.lossy)
+                })
                 .collect()
         };
         let edge = |name: &str, capacity, lossy| (name.to_string(), capacity, lossy);

@@ -16,7 +16,8 @@ use crate::signal::Signal;
 /// hand-over costs cache misses on both sides.
 pub(crate) const BATCH: usize = 16;
 
-/// How the queue on an edge between two threads behaves.
+/// How the queue on a connection between two threads behaves. By default it is blocking and holds 64
+/// blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Queue {
     pub(crate) capacity: usize,
@@ -24,9 +25,6 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// The capacity used by [`Pipeline::connect`](crate::Pipeline::connect).
-    pub const DEFAULT_CAPACITY: usize = 64;
-
     /// Holds up to `capacity` blocks. When it is full, the upstream thread waits.
     pub fn blocking(capacity: usize) -> Self {
         Self {
@@ -47,7 +45,7 @@ impl Queue {
 
 impl Default for Queue {
     fn default() -> Self {
-        Self::blocking(Self::DEFAULT_CAPACITY)
+        Self::blocking(64)
     }
 }
 

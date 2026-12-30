@@ -157,11 +157,6 @@ impl<T: Send + Sync + 'static> Output<T> {
             self.failure = Some(failure);
         }
     }
-
-    /// False when nothing is connected, so a stage can skip work nobody will see.
-    pub fn is_connected(&self) -> bool {
-        !self.edges.is_empty()
-    }
 }
 
 impl<T: Send + Sync + 'static> Edge<T> {
@@ -178,9 +173,6 @@ impl<T: Send + Sync + 'static> Edge<T> {
     }
 }
 
-/// See [`source_fn`].
-pub struct SourceFn<T, F>(F, PhantomData<fn() -> T>);
-
 /// Makes a [`Source`] from a closure that is called like [`Source::produce`].
 ///
 /// ```
@@ -193,13 +185,15 @@ pub struct SourceFn<T, F>(F, PhantomData<fn() -> T>);
 ///     Ok(if n < 100 { Flow::Continue } else { Flow::End })
 /// });
 /// ```
-pub fn source_fn<T, F>(f: F) -> SourceFn<T, F>
+pub fn source_fn<T, F>(f: F) -> impl Source<Out = T>
 where
     T: Send + Sync + 'static,
     F: FnMut(&mut Output<T>) -> Result<Flow> + Send + 'static,
 {
     SourceFn(f, PhantomData)
 }
+
+struct SourceFn<T, F>(F, PhantomData<fn() -> T>);
 
 impl<T, F> Source for SourceFn<T, F>
 where
@@ -213,11 +207,8 @@ where
     }
 }
 
-/// See [`map`].
-pub struct Map<I, O, R, F>(F, PhantomData<fn(I) -> (O, R)>);
-
 /// Makes a [`Stage`] from a closure that turns each block into one new value or block.
-pub fn map<I, O, R, F>(f: F) -> Map<I, O, R, F>
+pub fn map<I, O, R, F>(f: F) -> impl Stage<In = I, Out = O>
 where
     I: Send + Sync + 'static,
     O: Send + Sync + 'static,
@@ -226,6 +217,8 @@ where
 {
     Map(f, PhantomData)
 }
+
+struct Map<I, O, R, F>(F, PhantomData<fn(I) -> (O, R)>);
 
 impl<I, O, R, F> Stage for Map<I, O, R, F>
 where
@@ -243,17 +236,16 @@ where
     }
 }
 
-/// See [`sink`].
-pub struct Sink<T, F>(F, PhantomData<fn(T)>);
-
 /// Makes a consuming [`Stage`] from a closure.
-pub fn sink<T, F>(f: F) -> Sink<T, F>
+pub fn sink<T, F>(f: F) -> impl Stage<In = T, Out = ()>
 where
     T: Send + Sync + 'static,
     F: FnMut(Block<T>) -> Result + Send + 'static,
 {
     Sink(f, PhantomData)
 }
+
+struct Sink<T, F>(F, PhantomData<fn(T)>);
 
 impl<T, F> Stage for Sink<T, F>
 where

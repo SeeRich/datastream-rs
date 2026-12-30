@@ -182,7 +182,8 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
-/// A source or stage failed: it returned an error or panicked.
+/// A source or stage failed: it returned an error or panicked. The error itself is the
+/// [`source`](std::error::Error::source) of this one.
 #[derive(Clone)]
 pub struct PipelineError(Arc<Failure>);
 
@@ -190,11 +191,6 @@ impl PipelineError {
     /// The name of the stage that failed.
     pub fn stage(&self) -> &str {
         &self.0.stage
-    }
-
-    /// What it returned.
-    pub fn error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-        &*self.0.error
     }
 }
 
@@ -212,7 +208,7 @@ impl fmt::Debug for PipelineError {
 
 impl std::error::Error for PipelineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.error())
+        Some(&*self.0.error)
     }
 }
 
@@ -798,7 +794,7 @@ impl Pipeline {
         let info = |(id, entry): (&NodeId, &Entry)| NodeInfo {
             id: *id,
             name: entry.name.to_string(),
-            thread: entry.unit.name.to_string(),
+            thread: entry.unit.root,
             blocks_in: entry.counters.received.load(Relaxed),
             blocks_out: entry.counters.pushed.load(Relaxed),
             edges: entry
@@ -806,7 +802,6 @@ impl Pipeline {
                 .iter()
                 .map(|edge| EdgeInfo {
                     to: edge.to,
-                    name: nodes[&edge.to].name.to_string(),
                     queue: edge.queue.as_deref().map(QueueInfo::new),
                 })
                 .collect(),
@@ -1203,7 +1198,7 @@ pub struct NodeInfo {
     /// The name it was added with.
     pub name: String,
     /// The node whose thread it runs on: itself, or the one it runs inline below.
-    pub thread: String,
+    pub thread: NodeId,
     /// Blocks received so far.
     pub blocks_in: u64,
     /// Blocks pushed so far.
@@ -1217,8 +1212,6 @@ pub struct NodeInfo {
 pub struct EdgeInfo {
     /// The downstream stage.
     pub to: NodeId,
-    /// Its name.
-    pub name: String,
     /// The queue in between, unless the downstream stage runs inline.
     pub queue: Option<QueueInfo>,
 }
@@ -1251,18 +1244,19 @@ impl QueueInfo {
 
 impl fmt::Display for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = |id| self.node(id).map_or("?", |node| node.name.as_str());
         for node in &self.nodes {
             write!(
                 f,
                 "{}: in {} out {}",
                 node.name, node.blocks_in, node.blocks_out
             )?;
-            if node.thread != node.name {
-                write!(f, " (inline on {})", node.thread)?;
+            if node.thread != node.id {
+                write!(f, " (inline on {})", name(node.thread))?;
             }
             writeln!(f)?;
             for edge in &node.edges {
-                write!(f, "  -> {}", edge.name)?;
+                write!(f, "  -> {}", name(edge.to))?;
                 if let Some(q) = &edge.queue {
                     write!(f, " [{}/{}]", q.queued, q.capacity)?;
                     if q.dropped > 0 {
