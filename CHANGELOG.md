@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-30)
 
 A redesign around one idea: a graph of stages on plain threads that can be edited while it runs.
 
