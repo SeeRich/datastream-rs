@@ -5,10 +5,10 @@ use std::marker::PhantomData;
 use crate::block::Block;
 use crate::tree::{Edge, Failure, Fallible, Link};
 
-/// Any error a stage wants to report. `?` converts most error types into it.
+/// Any error. `?` converts most types into it.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// The result type of [`Source`] and [`Stage`] methods.
+/// What [`Source`] and [`Stage`] methods return.
 pub type Result<T = (), E = Error> = std::result::Result<T, E>;
 
 /// Returned by [`Source::produce`]: keep going, or end the stream.
@@ -20,53 +20,44 @@ pub enum Flow {
     End,
 }
 
-/// Where blocks come from. Every source runs on its own thread.
+/// Produces blocks on its own thread.
 pub trait Source: Send + 'static {
-    /// The data in the blocks this source produces.
+    /// The data in the blocks it produces.
     type Out: Send + Sync + 'static;
 
-    /// Pushes zero or more blocks. Called in a loop until it returns [`Flow::End`].
-    ///
-    /// It may block, for example on a socket, but should return at least every 100 ms or so
-    /// (use a read timeout): stopping and editing the pipeline take effect between calls.
+    /// Pushes any number of blocks. It is called until it returns [`Flow::End`]. It may block, but
+    /// for 100 ms at most, because stops and edits wait for it.
     fn produce(&mut self, out: &mut Output<Self::Out>) -> Result<Flow>;
 
-    /// Called once when the stream ends, the pipeline stops, or the source is taken out of it, to
-    /// push whatever is left.
+    /// Called once at the end.
     fn finish(&mut self, _out: &mut Output<Self::Out>) -> Result {
         Ok(())
     }
 }
 
-/// One processing step. A stage that only consumes uses `type Out = ();`.
+/// Processes blocks. `Out` is `()` if it only consumes.
 pub trait Stage: Send + 'static {
-    /// The data in the blocks this stage receives.
+    /// The data in the blocks it receives.
     type In: Send + Sync + 'static;
-    /// The data in the blocks this stage produces.
+    /// The data in the blocks it produces.
     type Out: Send + Sync + 'static;
 
-    /// Handles one block and pushes zero or more.
+    /// Handles one block and pushes any number.
     fn process(&mut self, block: Block<Self::In>, out: &mut Output<Self::Out>) -> Result;
 
-    /// Called once when the stream ends or the stage is taken out of the pipeline, after the
-    /// last `process`, to push whatever is left. Not called after a failure of this stage.
+    /// Called once at the end, to push what is left.
     fn finish(&mut self, _out: &mut Output<Self::Out>) -> Result {
         Ok(())
     }
 
-    /// Called when there is nothing left to process for now. Stages that hold work in flight (on a
-    /// GPU, or in a partial batch) push it here, so a pause in the stream does not leave data stuck.
-    ///
-    /// More precisely: before the thread goes to sleep, or, for stages that run inline on a source's
-    /// thread, when [`Source::produce`] returns without having pushed anything. A stage that runs
-    /// inline below an [`Inlet`](crate::Inlet) never gets this call, because nobody can tell when
-    /// the next push will come. Give a stage that needs it a thread of its own.
+    /// Called when the stream pauses, to push work in flight. Inline stages below an
+    /// [`Inlet`](crate::Inlet) do not get this call.
     fn idle(&mut self, _out: &mut Output<Self::Out>) -> Result {
         Ok(())
     }
 }
 
-/// For graphs whose nodes are only known at run time.
+/// For sources that are only known at run time.
 impl<S: Source + ?Sized> Source for Box<S> {
     type Out = S::Out;
 
@@ -79,27 +70,7 @@ impl<S: Source + ?Sized> Source for Box<S> {
     }
 }
 
-/// For graphs whose nodes are only known at run time.
-///
-/// ```
-/// use datastream_rs::{map, Block, Node, Pipeline, Stage};
-///
-/// type Filter = Box<dyn Stage<In = f32, Out = f32>>;
-///
-/// fn build(name: &str) -> Option<Filter> {
-///     match name {
-///         "negate" => Some(Box::new(map(|x: Block<f32>| -*x))),
-///         "square" => Some(Box::new(map(|x: Block<f32>| *x * *x))),
-///         _ => None,
-///     }
-/// }
-///
-/// let pipeline = Pipeline::new();
-/// let filters: Vec<Node<Filter>> = ["negate", "square"]
-///     .iter()
-///     .map(|name| pipeline.stage(name, build(name).unwrap()))
-///     .collect();
-/// ```
+/// For stages that are only known at run time, as `Box<dyn Stage<In = X, Out = Y>>`.
 impl<S: Stage + ?Sized> Stage for Box<S> {
     type In = S::In;
     type Out = S::Out;
@@ -117,11 +88,11 @@ impl<S: Stage + ?Sized> Stage for Box<S> {
     }
 }
 
-/// Where a source or stage pushes its blocks. Every connected downstream stage gets each block.
+/// Where a source or stage pushes its blocks. Every connected stage gets each one.
 pub struct Output<T> {
     pub(crate) edges: Vec<Edge<T>>,
     pub(crate) pushed: u64,
-    /// The first failure of a stage running inline below this output.
+    /// The first failure of an inline stage below.
     pub(crate) failure: Option<Box<Failure>>,
 }
 
@@ -134,8 +105,7 @@ impl<T: Send + Sync + 'static> Output<T> {
         }
     }
 
-    /// Sends a value or a [`Block`] downstream. Waits while a downstream queue is full. With
-    /// nothing connected the block is discarded.
+    /// Sends a value or a [`Block`] downstream. Waits while a queue is full.
     #[inline]
     pub fn push(&mut self, block: impl Into<Block<T>>) {
         self.pushed += 1;
@@ -152,7 +122,7 @@ impl<T: Send + Sync + 'static> Output<T> {
                 return;
             }
         }
-        // The last one gets our handle, so a single consumer can modify the block for free.
+        // The last one gets our handle, so that a single consumer can write without a copy.
         if let Err(failure) = last.push(block) {
             self.failure = Some(failure);
         }
@@ -173,18 +143,7 @@ impl<T: Send + Sync + 'static> Edge<T> {
     }
 }
 
-/// Makes a [`Source`] from a closure that is called like [`Source::produce`].
-///
-/// ```
-/// use datastream_rs::{source_fn, Flow, Output};
-///
-/// let mut n = 0u64;
-/// let counter = source_fn(move |out: &mut Output<u64>| {
-///     out.push(n);
-///     n += 1;
-///     Ok(if n < 100 { Flow::Continue } else { Flow::End })
-/// });
-/// ```
+/// Makes a [`Source`] from a closure like [`Source::produce`].
 pub fn source_fn<T, F>(f: F) -> impl Source<Out = T>
 where
     T: Send + Sync + 'static,
@@ -207,7 +166,7 @@ where
     }
 }
 
-/// Makes a [`Stage`] from a closure that turns each block into one new value or block.
+/// Makes a [`Stage`] from a closure that turns a block into a new value or block.
 pub fn map<I, O, R, F>(f: F) -> impl Stage<In = I, Out = O>
 where
     I: Send + Sync + 'static,
@@ -236,7 +195,7 @@ where
     }
 }
 
-/// Makes a consuming [`Stage`] from a closure.
+/// Makes a [`Stage`] from a closure that only consumes blocks.
 pub fn sink<T, F>(f: F) -> impl Stage<In = T, Out = ()>
 where
     T: Send + Sync + 'static,

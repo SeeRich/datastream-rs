@@ -1,7 +1,5 @@
-//! The nodes that run on one thread: a source or threaded stage plus the inline stages below it.
-//!
-//! The tree owns its nodes, so a block passes from a stage to an inline stage by a plain call:
-//! no lock, no lookup, no reference count. Edits reach into a paused tree by [`NodeId`].
+//! The nodes that run on one thread: a source or threaded stage plus the inline stages below it,
+//! which get blocks by a plain call. Edits reach into a paused tree by [`NodeId`].
 
 use std::any::Any;
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering::*};
@@ -13,10 +11,10 @@ use crate::queue::{End, Rx, Tx, BATCH};
 use crate::stage::{Error, Flow, Output, Result, Source, Stage};
 use crate::unit::Blame;
 
-/// A stage that takes longer than this per block hands on each result at once.
+/// A stage that is slower than this per block hands on each result at once.
 const SLOW: Duration = Duration::from_micros(1);
 
-/// Identifies a node. Unique within the process, so handles of another pipeline never match.
+/// Identifies a source, stage or inlet. Unique within the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(u64);
 
@@ -33,7 +31,7 @@ pub(crate) struct Failure {
     pub(crate) error: Error,
 }
 
-/// Boxed so that the success path returns a single null-checked pointer.
+/// Boxed, so that success is just a null pointer.
 pub(crate) type Fallible<T = ()> = std::result::Result<T, Box<Failure>>;
 
 pub(crate) struct Edge<T> {
@@ -42,11 +40,11 @@ pub(crate) struct Edge<T> {
 }
 
 pub(crate) enum Link<T> {
-    /// The downstream stage runs on the same thread.
+    /// To a stage on the same thread.
     Inline(Box<dyn Receiver<T>>),
-    /// The downstream stage runs on its own thread.
+    /// To a stage on its own thread.
     Queue(Tx<T>),
-    /// The stream ended. Kept so the graph stays readable afterwards.
+    /// The stream has ended.
     Closed,
 }
 
@@ -57,30 +55,30 @@ pub(crate) struct Counters {
     pub(crate) pushed: AtomicU64,
 }
 
-/// Type-independent access to a node and everything inline below it.
+/// Type-independent access to a node and the inline stages below it.
 pub(crate) trait Tree: Any + Send {
     /// The [`TreeNode`] with this id.
     fn find(&mut self, id: NodeId) -> Option<&mut dyn Any>;
     /// The [`Output`] of the node with this id.
     fn output(&mut self, id: NodeId) -> Option<&mut dyn Any>;
-    /// Makes downstream threads notice everything pushed so far.
+    /// Makes everything pushed so far visible downstream.
     fn flush(&mut self);
     /// Runs the `idle` hooks.
     fn idle(&mut self) -> Fallible;
-    /// Runs the root's own `finish` hook, unless it is done. The stream goes on for what comes after.
+    /// Runs the `finish` hook of the root, once. The stream goes on downstream.
     fn finish_own(&mut self) -> Fallible;
-    /// Ends the stream here and for whatever comes after.
+    /// Ends the stream here and downstream.
     fn finish(&mut self) -> Fallible;
-    /// Ends every outgoing queue. No hook runs, now or later.
+    /// Ends the outgoing streams without running hooks.
     fn close(&mut self);
-    /// True once the stream of the root has ended.
+    /// True if the stream of the root has ended.
     fn is_done(&self) -> bool;
 }
 
 /// A [`Tree`] whose root takes blocks of `T`.
 pub(crate) trait Receiver<T>: Tree {
     fn receive(&mut self, block: Block<T>) -> Fallible;
-    /// Makes this inline stage the root of a tree of its own.
+    /// Makes this inline stage a root.
     fn into_body(self: Box<Self>) -> Box<dyn Body>;
 }
 
@@ -132,8 +130,7 @@ pub(crate) struct TreeNode<O: Hooks> {
     pub(crate) out: Output<O::Out>,
     received: u64,
     counters: Arc<Counters>,
-    /// `finish` has run, or something failed. No hook is called any more, wherever edits move this
-    /// node.
+    /// The stream has ended or failed. No more hooks are called.
     done: bool,
 }
 
@@ -150,7 +147,7 @@ impl<O: Hooks> TreeNode<O> {
         }
     }
 
-    /// Runs a hook. Returns its failure, or that of an inline stage it pushed to.
+    /// Runs a hook. Returns its failure, or that of an inline stage below.
     #[inline]
     fn hook<T>(&mut self, f: impl FnOnce(&mut O, &mut Output<O::Out>) -> Result<T>) -> Fallible<T> {
         let blame = Blame(&self.name);
@@ -194,7 +191,7 @@ impl<O: Hooks> Tree for TreeNode<O> {
             }
         }
         if news {
-            // One for all queues, because it costs more than the rest of this function.
+            // One for all queues, because it is the expensive part.
             fence(SeqCst);
             for edge in &self.out.edges {
                 if let Link::Queue(tx) = &edge.link {
@@ -259,7 +256,7 @@ impl<S: Stage> Receiver<S::In> for TreeNode<StageObject<S>> {
 }
 
 impl<T: 'static> Link<T> {
-    /// Ends the stream for whatever comes after this link.
+    /// Ends the stream for what comes after this link.
     pub(crate) fn finish(&mut self) -> Fallible {
         if let Link::Inline(node) = self {
             return node.finish();
@@ -268,7 +265,7 @@ impl<T: 'static> Link<T> {
         Ok(())
     }
 
-    /// Ends a queue link. Other links are left alone.
+    /// Closes a queue. Leaves other links alone.
     pub(crate) fn close(&mut self, end: End) {
         if matches!(self, Link::Queue(_)) {
             if let Link::Queue(tx) = std::mem::replace(self, Link::Closed) {
@@ -289,35 +286,35 @@ impl<T> Output<T> {
     }
 }
 
-/// What a call to [`Body::step`] achieved.
+/// What [`Body::step`] achieved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// It did something; call it again.
+    /// Call it again.
     Progress,
-    /// There is nothing to do until [`Body::is_ready`].
+    /// Nothing to do until [`Body::is_ready`].
     Idle,
-    /// The stream ended and every hook has run.
+    /// The stream has ended and all hooks have run.
     Ended,
 }
 
-/// Everything one thread owns: a tree and, for stages, its input queues.
+/// What one thread runs: a tree and, for a stage, its input queues.
 pub(crate) trait Body: Any + Send {
     fn tree(&mut self) -> &mut dyn Tree;
     /// Does one batch of work.
     fn step(&mut self) -> Fallible<Step>;
     /// True if `step` has something to do.
     fn is_ready(&self) -> bool;
-    /// Discards what is queued for this body.
+    /// Discards what is queued.
     fn drop_inputs(&mut self) {}
-    /// Adds an input queue, an `Rx` of this stage's input type.
+    /// Adds an input queue, an `Rx<In>`.
     fn add_input(&mut self, _rx: Box<dyn Any>) {
         unreachable!("only stages have inputs");
     }
-    /// Says that nobody will connect another input: the stage ends when those it has are empty.
+    /// Says that there will be no more inputs, so the stage can end.
     fn end(&mut self) {
         unreachable!("only stages have inputs");
     }
-    /// Makes a stage without inputs an inline stage: a `Box<dyn Receiver>` of its input type.
+    /// Makes this an inline stage: a `Box<dyn Receiver<In>>`.
     fn into_receiver(self: Box<Self>) -> Box<dyn Any> {
         unreachable!("only stages run inline");
     }
@@ -363,12 +360,11 @@ pub(crate) struct StageBody<S: Stage> {
     pub(crate) node: TreeNode<StageObject<S>>,
     /// Oldest first.
     pub(crate) inputs: Vec<Rx<S::In>>,
-    /// The input whose turn it is.
+    /// The input to start with.
     turn: usize,
-    /// Blocks to take from an input before the next one gets its turn and results are handed on.
+    /// Blocks to take from an input at a time.
     batch: usize,
-    /// This stage ends with its last input, because the stream of an input has ended (rather than
-    /// having been disconnected) or because there will be no more inputs.
+    /// Ends with its last input: the stream of one has ended, or there will be no more.
     finished: bool,
 }
 
@@ -383,7 +379,7 @@ impl<S: Stage> StageBody<S> {
         }
     }
 
-    /// Processes everything that is queued and drops the inputs, which have all been closed.
+    /// Processes what is left in the inputs, which are closed, and drops them.
     pub(crate) fn drain(&mut self) -> Fallible {
         for mut input in self.inputs.drain(..) {
             input.drain(usize::MAX, |block| self.node.receive(block))?;
@@ -407,8 +403,8 @@ impl<S: Stage> Body for StageBody<S> {
         } = self;
         let start = Instant::now();
         let mut taken = 0;
-        // Ended inputs first, one after the other, oldest first: after an edit, what was sent before
-        // it comes before what is sent after it, even if that takes another way.
+        // Closed inputs first, oldest first. That keeps the order when an edit moves a stream to a new
+        // queue.
         for input in inputs.iter_mut().filter(|input| input.is_closed()) {
             taken = input.drain(*batch, |block| node.receive(block))?;
             if taken > 0 {
@@ -465,7 +461,7 @@ impl<S: Stage> Body for StageBody<S> {
     }
 }
 
-/// The body behind an [`Inlet`](crate::Inlet). No thread runs it: pushes run on the caller's.
+/// The body of an [`Inlet`](crate::Inlet). It has no thread, because pushes run on the caller's.
 pub(crate) struct InletBody<T: Send + Sync + 'static> {
     pub(crate) node: TreeNode<InletObject<T>>,
 }

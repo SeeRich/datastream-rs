@@ -15,13 +15,11 @@ use std::{
     thread::{self, Thread},
 };
 
-/// A wakeup channel for a single waiting thread (which thread that is may change over time).
+/// Wakes one waiting thread.
 ///
-/// The protocol: whoever makes the condition true first publishes it and then calls
-/// [`notify`](Self::notify); the waiter announces itself in `sleeping` and then checks the
-/// condition once more before it parks. Each side has a `SeqCst` fence between its write and its
-/// read, so at least one of them sees the other: either the waiter sees the condition, or the
-/// notifier sees `sleeping`. That is why parking needs no timeout.
+/// The notifier publishes a change, then looks for a sleeper. The waiter announces its sleep, then
+/// looks for the change. Fences in between make sure that at least one sees the other, so no
+/// timeout is needed.
 #[derive(Default)]
 pub(crate) struct Signal {
     sleeping: AtomicBool,
@@ -29,15 +27,15 @@ pub(crate) struct Signal {
 }
 
 impl Signal {
-    /// Wakes the waiter if it is asleep. Call it after publishing the change it waits for.
+    /// Wakes the waiter if it is asleep. Call it after publishing the change.
     #[inline]
     pub(crate) fn notify(&self) {
         fence(Ordering::SeqCst);
         self.notify_after_fence();
     }
 
-    /// Like [`notify`](Self::notify), for a caller that has published several changes and then
-    /// issued one `SeqCst` fence for all of them. The fence is most of the cost.
+    /// [`notify`](Self::notify) without the fence, which several changes can share. It is most of
+    /// the cost.
     #[inline]
     pub(crate) fn notify_after_fence(&self) {
         if self.sleeping.load(Ordering::Relaxed) {
@@ -55,7 +53,7 @@ impl Signal {
         }
     }
 
-    /// Returns once `ready` does. Spins briefly first, then sleeps between checks.
+    /// Returns once `ready` does. Spins briefly before it sleeps.
     pub(crate) fn wait_until(&self, mut ready: impl FnMut() -> bool) {
         #[cfg(not(loom))]
         {
@@ -69,8 +67,7 @@ impl Signal {
         }
         *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread::current());
         loop {
-            // A store would do, but loom does not know that a store cannot land in the middle of the
-            // swap in `wake`.
+            // A store would do, but loom would let it land in the middle of the swap in `wake`.
             self.sleeping.swap(true, Ordering::Relaxed);
             fence(Ordering::SeqCst);
             if ready() {

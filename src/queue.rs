@@ -1,7 +1,4 @@
-//! The bounded queue behind every edge that crosses threads: one producer, one consumer.
-//!
-//! The ring itself is [`rtrb`]. This module adds what a pipeline edge needs on top: sleeping
-//! when it is full or empty, an end marker, a lossy mode, and counters.
+//! The queue between two threads: an [`rtrb`] ring, plus sleeping, an end, a lossy mode and counters.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
@@ -12,12 +9,10 @@ use rtrb::chunks::ChunkError;
 use crate::block::Block;
 use crate::signal::Signal;
 
-/// Blocks handed from one thread to the other at a time, if the stage is fast enough. Every
-/// hand-over costs cache misses on both sides.
+/// Blocks handed over at a time while the stage is fast. Each hand-over costs cache misses.
 pub(crate) const BATCH: usize = 16;
 
-/// How the queue on a connection between two threads behaves. By default it is blocking and holds 64
-/// blocks.
+/// Settings of the queue between two threads. By default it blocks and holds 64 blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Queue {
     pub(crate) capacity: usize,
@@ -25,7 +20,7 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Holds up to `capacity` blocks. When it is full, the upstream thread waits.
+    /// The upstream waits while `capacity` blocks are queued.
     pub fn blocking(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
@@ -33,8 +28,7 @@ impl Queue {
         }
     }
 
-    /// Holds up to `capacity` blocks. When it is full, new blocks are dropped and counted, so a
-    /// slow reader never holds the pipeline up. Meant for monitors and displays.
+    /// New blocks are dropped and counted while `capacity` are queued. For displays.
     pub fn lossy(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
@@ -49,12 +43,12 @@ impl Default for Queue {
     }
 }
 
-/// Why a queue will not receive any more blocks.
+/// Why a queue was closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum End {
-    /// The upstream reached the end of its stream.
+    /// The stream ended.
     Finished,
-    /// The edge was removed by an edit. The stream goes on elsewhere.
+    /// An edit removed the edge. The stream goes on elsewhere.
     Detached,
 }
 
@@ -76,16 +70,16 @@ pub(crate) struct QueueStats {
 struct Shared {
     end: AtomicU8,
     receiver_gone: AtomicBool,
-    /// Wakes the producer when there is room again.
+    /// Wakes the producer when there is room.
     room: Signal,
     stats: Arc<QueueStats>,
 }
 
-/// The upstream end of an edge.
+/// The producer's end.
 pub(crate) struct Tx<T> {
     ring: rtrb::Producer<Block<T>>,
     shared: Arc<Shared>,
-    /// Wakes the consuming thread when there is data.
+    /// Wakes the consumer.
     data: Arc<Signal>,
     lossy: bool,
     /// Pushed, but not in the ring yet.
@@ -95,7 +89,7 @@ pub(crate) struct Tx<T> {
     flushed: u64,
 }
 
-/// The downstream end of an edge.
+/// The consumer's end.
 pub(crate) struct Rx<T> {
     ring: rtrb::Consumer<Block<T>>,
     shared: Arc<Shared>,
@@ -133,8 +127,8 @@ pub(crate) fn queue<T>(options: Queue, data: Arc<Signal>) -> (Tx<T>, Rx<T>) {
 }
 
 impl<T> Tx<T> {
-    /// Queues a block, waiting for room if the queue blocks. Discards the block if the consumer
-    /// is gone. The consumer may not notice before [`flush`](Self::flush).
+    /// Queues a block. If the queue is full, waits or drops it. The consumer may not notice before
+    /// [`flush`](Self::flush).
     #[inline]
     pub(crate) fn push(&mut self, block: Block<T>) {
         self.pending.push(block);
@@ -167,7 +161,7 @@ impl<T> Tx<T> {
         }
     }
 
-    /// Waits until the full ring has room. Returns false if the blocks should be discarded.
+    /// Waits for room. False if the blocks should be discarded.
     #[cold]
     fn make_room(&mut self) -> bool {
         if self.lossy {
@@ -175,7 +169,7 @@ impl<T> Tx<T> {
             dropped.store(dropped.load(Relaxed) + self.pending.len() as u64, Relaxed);
             return false;
         }
-        // The consumer may be asleep with a queue full of blocks it was not told about.
+        // The consumer may be asleep, unaware of the queued blocks.
         if self.mark_flushed() {
             self.data.notify();
         }
@@ -183,19 +177,19 @@ impl<T> Tx<T> {
         shared
             .room
             .wait_until(|| !ring.is_full() || shared.receiver_gone.load(Acquire));
-        // Still full only if the consumer is gone, and then nobody misses the blocks.
+        // Still full only if the consumer is gone.
         !ring.is_full()
     }
 
-    /// Makes sure the consumer notices everything pushed so far.
+    /// Makes the consumer notice everything pushed so far.
     fn flush(&mut self) {
         if self.publish() {
             self.data.notify();
         }
     }
 
-    /// The first half of [`flush`](Self::flush). If it returns true, a `SeqCst` fence and
-    /// [`wake`](Self::wake) have to follow. One fence is enough for several queues.
+    /// First half of [`flush`](Self::flush). After `true`, a `SeqCst` fence and
+    /// [`wake`](Self::wake) must follow. Queues can share the fence.
     #[inline]
     pub(crate) fn publish(&mut self) -> bool {
         self.hand_over();
@@ -212,13 +206,13 @@ impl<T> Tx<T> {
         news
     }
 
-    /// The second half of [`flush`](Self::flush).
+    /// Second half of [`flush`](Self::flush).
     #[inline]
     pub(crate) fn wake(&self) {
         self.data.notify_after_fence();
     }
 
-    /// Ends the queue. The consumer still receives everything already in it.
+    /// Closes the queue. Blocks already in it still arrive.
     pub(crate) fn close(mut self, end: End) {
         self.flush();
         let end = match end {
@@ -236,7 +230,7 @@ impl<T> Tx<T> {
 
 impl<T> Drop for Tx<T> {
     fn drop(&mut self) {
-        // Dropped without `close`: the stream ended here, for example because a stage panicked.
+        // Dropped without `close`, for example because a stage panicked.
         let _ = self
             .shared
             .end
@@ -247,7 +241,7 @@ impl<T> Drop for Tx<T> {
 }
 
 impl<T> Rx<T> {
-    /// Hands up to `max` queued blocks to `f`, in order. Returns how many there were.
+    /// Calls `f` with up to `max` blocks. Returns how many there were.
     #[inline]
     pub(crate) fn drain<E>(
         &mut self,
@@ -268,20 +262,20 @@ impl<T> Rx<T> {
         Ok(count)
     }
 
-    /// True once nothing more will be added. Blocks may still be queued.
+    /// True if nothing more will be added. Blocks may still be queued.
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.shared.end.load(Acquire) != OPEN
     }
 
-    /// True if there is something to do: blocks to take or an end to handle.
+    /// True if there are blocks to take or an end to handle.
     pub(crate) fn is_ready(&self) -> bool {
         self.is_closed() || !self.ring.is_empty()
     }
 
-    /// Why the queue ended, once it has ended and every block in it was taken.
+    /// Why the queue was closed, once it is empty.
     pub(crate) fn ended(&self) -> Option<End> {
-        // The end is stored after the last push, so seeing it first makes `is_empty` final.
+        // Read before `is_empty`, because it is stored after the last push.
         let end = match self.shared.end.load(Acquire) {
             OPEN => return None,
             FINISHED => End::Finished,

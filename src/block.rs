@@ -6,20 +6,8 @@ use std::sync::Arc;
 
 /// A shared handle to one block of data.
 ///
-/// Cloning bumps a reference count and never copies the data. Reading goes through `Deref`.
-/// Writing goes through [`make_mut`](Self::make_mut), which is free when this is the only handle
-/// to the block (the usual case in a chain) and copies the data otherwise, so a stage can never
-/// change what another stage is reading.
-///
-/// ```
-/// use datastream_rs::Block;
-///
-/// let mut a = Block::new(vec![1, 2, 3]);
-/// a.make_mut()[0] = 10; // only handle: modified in place
-/// let b = a.clone();
-/// a.make_mut()[0] = 99; // `b` still reads the old data, so this copies first
-/// assert_eq!((a[0], b[0]), (99, 10));
-/// ```
+/// Cloning the handle does not copy the data. Read through `Deref`, write through
+/// [`make_mut`](Self::make_mut).
 pub struct Block<T>(Arc<T>);
 
 impl<T> Block<T> {
@@ -28,7 +16,7 @@ impl<T> Block<T> {
         Self(Arc::new(value))
     }
 
-    /// Write access. Copies the data first if another handle to this block exists.
+    /// Write access. Copies the data first if there are other handles.
     pub fn make_mut(&mut self) -> &mut T
     where
         T: Clone,
@@ -36,9 +24,8 @@ impl<T> Block<T> {
         Arc::make_mut(&mut self.0)
     }
 
-    /// Takes the data out if this is the only handle to the block, and gives the block back
-    /// otherwise. Never copies, so it is the way to reuse a buffer once every reader is done with it,
-    /// and to get at data that is not `Clone`.
+    /// Takes the data out, for example to reuse a buffer. Returns the block if there are other
+    /// handles.
     pub fn try_take(self) -> Result<T, Self> {
         Arc::try_unwrap(self.0).map_err(Self)
     }

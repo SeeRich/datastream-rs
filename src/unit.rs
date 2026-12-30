@@ -15,8 +15,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 thread_local! {
-    /// The pipelines whose stage code this thread is running. Several if a stage uses another
-    /// pipeline.
+    /// The pipelines whose stage code this thread runs. One can call into another.
     static RUNNING: RefCell<Vec<*const Core>> = const { RefCell::new(Vec::new()) };
     /// The innermost node whose hook a panic is unwinding.
     static BLAMED: Cell<Option<Arc<str>>> = const { Cell::new(None) };
@@ -24,7 +23,7 @@ thread_local! {
 
 // `try_with`, because an inlet in a thread-local variable may outlive ours.
 
-/// Marks this thread as running stage code of a pipeline until dropped.
+/// Marks this thread as running stage code of a pipeline, until dropped.
 pub(crate) struct StageCode(());
 
 impl StageCode {
@@ -40,8 +39,7 @@ impl Drop for StageCode {
     }
 }
 
-/// Remembers whose hook panicked. [`forget`](std::mem::forget) it if the hook returns, and it
-/// costs nothing.
+/// Remembers whose hook panicked. Forget it if the hook returns.
 pub(crate) struct Blame<'a>(pub(crate) &'a Arc<str>);
 
 impl Drop for Blame<'_> {
@@ -54,11 +52,10 @@ impl Drop for Blame<'_> {
     }
 }
 
-/// Runs stage code and turns a panic into a [`Failure`] of the stage that panicked, or of `name` if
-/// it was not in a hook.
+/// Runs stage code. A panic becomes a failure of the hook that panicked, or else of `name`.
 fn guarded<R>(name: &Arc<str>, f: impl FnOnce() -> Fallible<R>) -> Fallible<R> {
     let blamed = || BLAMED.try_with(Cell::take).ok().flatten();
-    blamed(); // Left behind if a stage caught the panic of another one.
+    blamed(); // Left behind if a stage caught another one's panic.
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
         Err(Box::new(Failure {
             stage: blamed().unwrap_or_else(|| Arc::clone(name)),
@@ -93,7 +90,7 @@ struct Events {
 }
 
 impl Core {
-    /// Records that something `wait` cares about happened: a unit ended, an edit, a stop.
+    /// Reports a change that `wait` may care about.
     pub(crate) fn event(&self) {
         lock(&self.events).count += 1;
         self.changed.notify_all();
@@ -117,7 +114,7 @@ impl Core {
         self.event();
     }
 
-    /// Records a failure (the first one is kept) and stops the pipeline.
+    /// Stops the pipeline. Only the first failure is kept.
     pub(crate) fn fail(&self, failure: Box<Failure>) {
         lock(&self.events)
             .failure
@@ -129,14 +126,14 @@ impl Core {
         lock(&self.events).failure.clone()
     }
 
-    /// True while this thread runs stage code of this pipeline. An edit would wait for itself.
+    /// True if this thread runs stage code of this pipeline.
     pub(crate) fn in_stage_code(&self) -> bool {
         RUNNING
             .try_with(|running| running.borrow().contains(&std::ptr::from_ref(self)))
             .unwrap_or(false)
     }
 
-    /// Runs stage code on a thread that is not the stage's own.
+    /// Runs stage code on a thread that is not its own.
     pub(crate) fn run_here<R>(
         &self,
         name: &Arc<str>,
@@ -146,15 +143,14 @@ impl Core {
         guarded(name, f)
     }
 
-    /// Ends the stream of a body that no thread runs.
+    /// Ends the stream of a body without a thread.
     pub(crate) fn finish(&self, name: &Arc<str>, body: &mut dyn Body) {
         if let Err(failure) = self.run_here(name, || body.tree().finish()) {
             self.give_up(name, body, failure);
         }
     }
 
-    /// Ends a body after a failure: runs no more hooks, ends the stream for whatever comes after it,
-    /// and drops what is queued for it. Dropping blocks is user code too, and it may panic as well.
+    /// Ends a body after a failure. No more hooks run, but dropping blocks may panic, too.
     pub(crate) fn give_up(&self, name: &Arc<str>, body: &mut dyn Body, failure: Box<Failure>) {
         self.fail(failure);
         let mut attempt = |f: fn(&mut dyn Body)| {
@@ -169,17 +165,17 @@ impl Core {
     }
 }
 
-/// A [`Body`] together with the means to run it on a thread and to borrow it back.
+/// A [`Body`], and the means to run it on a thread or to borrow it for an edit.
 ///
-/// The body sits in the slot whenever its thread is not running it: before the start, after the
-/// end, and while an edit has it. That is why building and editing a pipeline are the same code.
+/// The body is here whenever its thread is not running it, so building and editing are the same
+/// code.
 pub(crate) struct Unit {
-    /// The node at the root of the tree. It never changes.
+    /// The root of the tree. It never changes.
     pub(crate) root: NodeId,
     pub(crate) name: Arc<str>,
-    /// The thread of this unit sleeps on this.
+    /// What the thread sleeps on.
     pub(crate) signal: Arc<Signal>,
-    /// Mirrors `Slot::paused` for a check that costs one relaxed load.
+    /// Mirrors `Slot::paused`, for a cheap check.
     pause: AtomicBool,
     slot: Mutex<Slot>,
     changed: Condvar,
@@ -187,7 +183,7 @@ pub(crate) struct Unit {
 
 struct Slot {
     body: Option<Box<dyn Body>>,
-    /// Somebody wants the body, or has it.
+    /// An edit wants the body, or has it.
     paused: bool,
     state: State,
 }
@@ -197,7 +193,7 @@ pub(crate) enum State {
     /// No thread yet.
     New,
     Running,
-    /// The stream ended, or the unit was taken out of the pipeline.
+    /// The stream has ended, or an edit took the unit out.
     Ended,
 }
 
@@ -225,9 +221,8 @@ impl Unit {
         lock(&self.slot).state = state;
     }
 
-    /// Takes the body, waiting for its thread to reach the end of the current batch.
-    ///
-    /// Callers hold the graph lock, so only one edit asks for a body at a time.
+    /// Waits for the end of the batch and takes the body. Callers hold the graph lock, so there is
+    /// one edit at a time.
     pub(crate) fn pause(self: &Arc<Self>) -> Paused {
         let mut slot = lock(&self.slot);
         slot.paused = true;
@@ -245,8 +240,7 @@ impl Unit {
         }
     }
 
-    /// The thread's side of [`pause`](Self::pause): waits until the body is available and takes
-    /// it. `None` if the edit ended this unit.
+    /// Waits until no edit has the body, and takes it. `None` if the edit ended this unit.
     fn resume(&self, slot: MutexGuard<'_, Slot>) -> Option<Box<dyn Body>> {
         let mut slot = self
             .changed
@@ -294,8 +288,7 @@ impl Unit {
         core.event();
     }
 
-    /// Runs `f` on the body in place, without taking it out. For units that no thread runs. Waits
-    /// while an edit has the body. `None` if the stream has ended.
+    /// Runs `f` in place, or returns `None` if the stream has ended. For units without a thread.
     pub(crate) fn with_slot<R>(&self, f: impl FnOnce(&mut dyn Body, &mut State) -> R) -> Option<R> {
         let mut slot = self
             .changed
@@ -312,7 +305,7 @@ impl Unit {
     }
 }
 
-/// A body taken out of its [`Unit`]. Goes back when this is dropped, also on a panic.
+/// A body borrowed from its [`Unit`] until this is dropped.
 pub(crate) struct Paused {
     pub(crate) unit: Arc<Unit>,
     body: Option<Box<dyn Body>>,
@@ -323,7 +316,7 @@ impl Paused {
         &mut **self.body.as_mut().expect("present until dropped")
     }
 
-    /// Takes the body for good and ends the unit's thread, if it has one.
+    /// Keeps the body for good and ends the unit.
     pub(crate) fn retire(&mut self) -> Box<dyn Body> {
         self.unit.set_state(State::Ended);
         self.body.take().expect("present until dropped")

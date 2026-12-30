@@ -32,7 +32,7 @@ pub struct SourceNode<S> {
 macro_rules! handle {
     ($name:ident) => {
         impl<S> $name<S> {
-            /// Identifies the node, for example in a [`Snapshot`].
+            /// Identifies the node in a [`Snapshot`].
             pub fn id(&self) -> NodeId {
                 self.id
             }
@@ -101,7 +101,7 @@ mod sealed {
         }
     }
 
-    /// A node with an object of the user's in it.
+    /// A node that holds a source or stage.
     pub trait Access: Handle {
         type Object: 'static;
         fn get(node: &mut dyn Any) -> Option<&mut Self::Object>;
@@ -121,7 +121,7 @@ mod sealed {
 }
 use sealed::{Access, Handle, Remove};
 
-/// Anything blocks can come from: a [`SourceNode`], a [`Node`], or an [`Inlet`].
+/// What blocks can come from: a [`SourceNode`], a [`Node`] or an [`Inlet`].
 pub trait Upstream: Handle {
     /// The data in the blocks it produces.
     type Out: Send + Sync + 'static;
@@ -140,24 +140,24 @@ impl<T: Send + Sync + 'static> Upstream for Inlet<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EditError {
-    /// The node was removed, or belongs to another pipeline.
+    /// Removed, or part of another pipeline.
     UnknownNode,
-    /// The two nodes are already connected (or would be connected twice after the edit).
+    /// They are connected already, or would be twice.
     AlreadyConnected(String, String),
     /// There is no such connection.
     NotConnected(String, String),
-    /// The connection would close a loop.
+    /// It would close a loop.
     Cycle(String, String),
-    /// The stage runs inline, so it can have only one upstream.
+    /// An inline stage can have only one upstream.
     InlineFanIn(String),
-    /// The stage to insert already has connections of its own.
+    /// The new stage already has connections.
     NotFresh(String),
-    /// Removing the stage would connect neighbours of different types. Use
-    /// [`Pipeline::replace`], or disconnect it first.
+    /// The neighbours have different types. Use [`replace`](Pipeline::replace) or
+    /// [`disconnect`](Pipeline::disconnect).
     TypeMismatch(String),
-    /// The node's stream has already ended.
+    /// The stream of the node has ended.
     Ended(String),
-    /// Stage code cannot edit or wait for the pipeline it runs in. Do it from another thread.
+    /// Stage code cannot edit or wait for its own pipeline.
     CalledFromStage,
 }
 
@@ -182,8 +182,7 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
-/// A source or stage failed: it returned an error or panicked. The error itself is the
-/// [`source`](std::error::Error::source) of this one.
+/// A source or stage returned an error or panicked. `source()` is the error itself.
 #[derive(Clone)]
 pub struct PipelineError(Arc<Failure>);
 
@@ -214,24 +213,12 @@ impl std::error::Error for PipelineError {
 
 /// A graph of sources and stages, and the threads that run it.
 ///
-/// The same methods build the graph and change it while it runs. An edit takes effect between two
-/// blocks: it pauses the thread it concerns (its upstreams just see a queue filling up), changes
-/// the connections, and lets it continue. No block is lost, duplicated or reordered.
-///
-/// All methods take `&self`, so a pipeline can be shared with a control thread or a GUI. Edits
-/// wait for the stage they concern to finish its current block, and one another.
-///
-/// Stage code cannot edit the pipeline it runs in, because it would wait for itself, but it may
-/// call [`stop`](Self::stop) and [`snapshot`](Self::snapshot). It may use another pipeline, as long
-/// as that one's stages do not edit the first in return.
-///
-/// A pipeline runs once. Dropping it stops it and waits for its threads, except in its own stage
-/// code, where it is only stopped.
+/// Any thread can edit it while it runs, except its own stage code. Edits take effect between two
+/// blocks and never lose, duplicate or reorder any. Dropping it stops it and waits for its threads.
 pub struct Pipeline {
     core: Arc<Core>,
     graph: Mutex<Graph>,
-    /// The nodes after the last edit. Unlike `graph`, this is never locked for long, so
-    /// [`snapshot`](Self::snapshot) works at any time and anywhere.
+    /// The nodes after the last edit, for snapshots. Never locked for long.
     view: Mutex<Nodes>,
 }
 
@@ -248,7 +235,7 @@ struct Graph {
 struct Entry {
     name: Arc<str>,
     kind: Kind,
-    /// The unit whose tree holds this node.
+    /// Has this node in its tree.
     unit: Arc<Unit>,
     counters: Arc<Counters>,
     edges: Vec<EdgeEntry>,
@@ -258,9 +245,9 @@ struct Entry {
 enum Kind {
     Source,
     Inlet,
-    /// Runs on its own thread.
+    /// Has its own thread.
     Stage,
-    /// Runs on its upstream's thread.
+    /// Runs on the thread of its upstream.
     Inline,
 }
 
@@ -272,7 +259,7 @@ struct EdgeEntry {
 }
 
 impl EdgeEntry {
-    /// The options of the queue, or the default for a connection that has none.
+    /// The settings of the queue, or the default if there is none.
     fn options(&self) -> Queue {
         self.queue
             .as_ref()
@@ -280,8 +267,7 @@ impl EdgeEntry {
     }
 }
 
-/// The locked graph during an edit. Afterwards, this updates the view and wakes `wait`, because an
-/// edit can leave a stage without anything to wait for.
+/// The locked graph during an edit. Then updates the view and wakes `wait`, which may be done now.
 struct Edit<'a> {
     graph: MutexGuard<'a, Graph>,
     view: &'a Mutex<Nodes>,
@@ -308,7 +294,7 @@ impl Drop for Edit<'_> {
     }
 }
 
-/// An edge that was taken out of `from`, and what is needed to put another in its place.
+/// Where an edge was taken out, to put another in its place.
 struct Gap {
     from: NodeId,
     index: usize,
@@ -346,11 +332,9 @@ impl Pipeline {
         }
     }
 
-    /// Adds a source. It gets its own thread, which starts with the pipeline, or as soon as the
-    /// source is connected if the pipeline already runs.
+    /// Adds a source with its own thread. In a running pipeline it starts when it is connected.
     ///
-    /// # Panics
-    /// This, and the other methods that add a node, panic in stage code of the same pipeline.
+    /// Like all methods that add a node, it panics in stage code of this pipeline.
     pub fn source<S: Source>(&self, name: &str, source: S) -> SourceNode<S> {
         let id = NodeId::next();
         let (name, counters) = (Arc::<str>::from(name), Arc::<Counters>::default());
@@ -366,14 +350,13 @@ impl Pipeline {
         }
     }
 
-    /// Adds a stage that runs on its own thread. It may have several upstreams.
+    /// Adds a stage with its own thread. It can have several upstreams.
     pub fn stage<S: Stage>(&self, name: &str, stage: S) -> Node<S> {
         self.add_stage(name, stage, Kind::Stage)
     }
 
-    /// Adds a stage that runs on the thread of its upstream, as a direct call without a queue.
-    /// That is cheaper than a thread for light work. It can have only one upstream. If it relies on
-    /// [`Stage::idle`], do not connect it directly to an [`Inlet`].
+    /// Adds a stage that its upstream calls directly, without a thread or queue. It can have one
+    /// upstream.
     pub fn inline_stage<S: Stage>(&self, name: &str, stage: S) -> Node<S> {
         self.add_stage(name, stage, Kind::Inline)
     }
@@ -390,8 +373,7 @@ impl Pipeline {
         }
     }
 
-    /// Adds an entry point for blocks pushed by application threads. Connect it like a source. Its
-    /// stream ends, and [`wait`](Self::wait) can return, when the [`Inlet`] is dropped.
+    /// Adds an entry point for blocks from application threads. Connect it like a source.
     pub fn inlet<T: Send + Sync + 'static>(&self, name: &str) -> Inlet<T> {
         let id = NodeId::next();
         let (name, counters) = (Arc::<str>::from(name), Arc::<Counters>::default());
@@ -443,17 +425,7 @@ impl Pipeline {
         })
     }
 
-    /// Sends the blocks of `from` to `to`, in addition to wherever they go already.
-    ///
-    /// The types are checked at compile time:
-    ///
-    /// ```compile_fail
-    /// # use datastream_rs::*;
-    /// let p = Pipeline::new();
-    /// let numbers = p.stage("numbers", map(|x: Block<u32>| *x));
-    /// let text = p.stage("text", map(|s: Block<String>| s));
-    /// p.connect(&numbers, &text); // u32 is not String
-    /// ```
+    /// Sends the blocks of `from` to `to`, too.
     pub fn connect<A, B>(&self, from: &A, to: &Node<B>) -> Result<(), EditError>
     where
         A: Upstream,
@@ -462,8 +434,7 @@ impl Pipeline {
         self.connect_with(from, to, Queue::default())
     }
 
-    /// [`connect`](Self::connect) with a queue other than the default. The queue is ignored if
-    /// `to` runs inline.
+    /// [`connect`](Self::connect) with a queue of your choice. It is ignored if `to` runs inline.
     pub fn connect_with<A, B>(&self, from: &A, to: &Node<B>, queue: Queue) -> Result<(), EditError>
     where
         A: Upstream,
@@ -501,14 +472,7 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Removes a connection. Blocks already on their way still arrive.
-    ///
-    /// Without any upstream, `to` idles until it is connected again or the pipeline ends. But once
-    /// the stream of one of its upstreams has ended, it ends together with the last connection it
-    /// has left, so connect a new upstream before you disconnect the last old one.
-    ///
-    /// A source without connections keeps running, and its blocks are discarded. To end it, use
-    /// [`remove`](Self::remove).
+    /// Removes a connection. Blocks already queued still arrive.
     pub fn disconnect<A, B>(&self, from: &A, to: &Node<B>) -> Result<(), EditError>
     where
         A: Upstream,
@@ -523,8 +487,7 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Puts `stage`, which must not have any connections yet, between two connected nodes. Both new
-    /// connections have the kind of [`Queue`] the old one had.
+    /// Puts an unconnected stage between two connected nodes. Keeps the settings of the queue.
     pub fn insert<A, S, B>(&self, from: &A, stage: &Node<S>, to: &Node<B>) -> Result<(), EditError>
     where
         A: Upstream,
@@ -544,16 +507,10 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Takes a node out and returns the stage or source in it.
+    /// Takes a stage, source or inlet out and returns it. The neighbours of a stage are connected
+    /// to each other.
     ///
-    /// The upstreams of a stage are connected to its downstreams instead, so if it sits between
-    /// others, its input and output types must be the same. Such a connection is lossy if one of
-    /// the two it replaces was. Blocks already queued for the stage are processed first, on the
-    /// calling thread, then [`Stage::finish`] pushes whatever it still holds. Before the pipeline is
-    /// started, all of that has to fit into the queues behind the stage.
-    ///
-    /// Removing a source or an [`Inlet`] is not the end of the stream for the stages behind it. They
-    /// idle until they are connected again or the pipeline ends.
+    /// Before that, the calling thread lets a stage process what is queued for it.
     pub fn remove<N: Remove>(&self, node: &N) -> Result<N::Object, EditError> {
         node.remove(self)
     }
@@ -603,9 +560,8 @@ impl Pipeline {
                 graph.splice(upstream, gaps[0].from, index, vec![edge], vec![entry]);
                 continue;
             }
-            // Several upstreams cannot share a queue, and a queue cannot become lossy, so there are
-            // new ones. The old one ends while the downstream is paused, so the downstream will
-            // empty it before it looks at the others.
+            // Upstreams cannot share a queue, and a queue cannot become lossy, so make new ones. The
+            // old one closes while the downstream is paused, so it is emptied first.
             let mut target = graph.pause_ended(entry.to);
             for gap in &gaps {
                 let upstream = paused.unit(&graph, gap.from);
@@ -619,7 +575,7 @@ impl Pipeline {
         Ok(stage)
     }
 
-    /// Removes a node that cannot have an upstream: a source or an inlet.
+    /// Removes a source or an inlet.
     fn remove_first<B: Body, H: Hooks>(
         &self,
         id: NodeId,
@@ -639,9 +595,7 @@ impl Pipeline {
         Ok(node.object)
     }
 
-    /// Puts `new`, which must not have any connections yet, in the place of `old`, and returns
-    /// `old`'s stage. `old` first processes everything queued for it, as in
-    /// [`remove`](Self::remove). Like `insert`, this needs a stream that has not ended yet.
+    /// Puts an unconnected stage in the place of `old`. Otherwise like [`remove`](Self::remove).
     pub fn replace<A, B>(&self, old: &Node<A>, new: &Node<B>) -> Result<A, EditError>
     where
         A: Stage,
@@ -673,8 +627,8 @@ impl Pipeline {
         Ok(extracted.stage)
     }
 
-    /// Runs `f` on a source or stage between two blocks, for example to change a parameter or to
-    /// read a result. Also works before the start and after the end.
+    /// Calls `f` with a source or stage between two blocks, to read or change its state. Works at
+    /// any time.
     pub fn with<N: Access, R>(
         &self,
         node: &N,
@@ -692,14 +646,7 @@ impl Pipeline {
         Ok(f(object))
     }
 
-    /// Starts every thread. Does nothing if that has happened before: a pipeline runs once, so
-    /// build a new one to run again.
-    ///
-    /// If a thread cannot be started, that is a failure of its stage, which [`wait`](Self::wait)
-    /// reports.
-    ///
-    /// # Panics
-    /// In stage code of this pipeline.
+    /// Starts all threads. A pipeline runs only once. Panics in stage code of this pipeline.
     pub fn start(&self) {
         let graph = self.lock_graph();
         let mut graph = graph.expect("stage code cannot start its pipeline");
@@ -717,18 +664,13 @@ impl Pipeline {
         }
     }
 
-    /// Asks every source to stop. Returns at once; blocks already in the pipeline are still
-    /// processed. Use [`wait`](Self::wait) to wait for the end. May be called from stage code.
+    /// Asks all sources to stop, and returns at once. Blocks in the pipeline are still processed.
     pub fn stop(&self) {
         self.core.stop();
     }
 
-    /// Waits until the stream has ended everywhere: every source has finished, every [`Inlet`]
-    /// was dropped, and everything in flight was processed. Returns the first failure, if any.
-    /// Returns at once if the pipeline has not been started.
-    ///
-    /// # Panics
-    /// In stage code of this pipeline, which would wait for itself.
+    /// Waits until every stream has ended. Returns the first failure, if any. Panics in stage code
+    /// of this pipeline.
     pub fn wait(&self) -> Result<(), PipelineError> {
         assert!(
             !self.core.in_stage_code(),
@@ -749,8 +691,8 @@ impl Pipeline {
             .map_or(Ok(()), |f| Err(PipelineError(f)))
     }
 
-    /// Ends whatever will not end by itself. Once nothing is running, returns the threads to
-    /// join. That has to happen under the same lock: a stage added in between would never end.
+    /// Ends what will not end by itself. Once nothing runs, returns the threads to join. All under
+    /// one lock, because a stage added in between would never end.
     fn settle(&self) -> Option<Vec<JoinHandle<()>>> {
         let mut graph = lock(&self.graph);
         if !graph.started {
@@ -771,7 +713,7 @@ impl Pipeline {
             }
         }
         if running(&[Kind::Source, Kind::Inlet]).is_empty() {
-            // Edits can leave a stage without an upstream. Nothing will feed it any more.
+            // Nothing will feed a stage without an upstream any more.
             for (&id, entry) in &graph.nodes {
                 match (entry.kind, entry.unit.state()) {
                     _ if !graph.upstreams(id).is_empty() => {}
@@ -787,8 +729,7 @@ impl Pipeline {
         Some(std::mem::take(&mut graph.threads))
     }
 
-    /// The graph after the last edit, with the counters as they are now, for monitoring. Does not
-    /// pause anything or wait for anything, and stage code may call it, too.
+    /// The graph with its current counters. Never waits, and stage code can call it.
     pub fn snapshot(&self) -> Snapshot {
         let nodes = lock(&self.view);
         let info = |(id, entry): (&NodeId, &Entry)| NodeInfo {
@@ -825,7 +766,7 @@ impl Drop for Pipeline {
 struct PausedSet(Vec<Paused>);
 
 impl PausedSet {
-    /// The paused unit that holds this node.
+    /// The paused unit of a node.
     fn unit(&mut self, graph: &Graph, id: NodeId) -> &mut Paused {
         let root = graph.nodes[&id].unit.root;
         self.0
@@ -836,15 +777,14 @@ impl PausedSet {
 }
 
 impl Graph {
-    /// Pauses a stage whose upstreams are paused already. `None` if it is inline below one of them
-    /// and so paused with it.
+    /// Pauses a stage after its upstreams. `None` if it is inline, and so paused with them.
     fn pause_behind(&self, upstreams: &[NodeId], id: NodeId) -> Option<Paused> {
         let paused_already = self.nodes[&id].kind == Kind::Inline && !upstreams.is_empty();
         (!paused_already).then(|| self.pause_ended(id))
     }
 
-    /// Takes a stage out of the graph, after it has processed everything queued for it. It has to be
-    /// paused before it loses its inputs, or it might take that for the end of the stream.
+    /// Takes a stage out of the graph after it has processed its queues. It is paused first, or it
+    /// would take the loss of its inputs for the end of the stream.
     fn extract<S: Stage>(
         &mut self,
         upstreams: &mut PausedSet,
@@ -935,7 +875,7 @@ impl Graph {
         false
     }
 
-    /// Pauses the unit that holds `id`, unless its stream has ended.
+    /// Pauses the unit of a node. Refuses if its stream has ended.
     fn pause(&self, id: NodeId) -> Result<Paused, EditError> {
         let paused = self.pause_ended(id);
         if paused.unit.state() == State::Ended {
@@ -944,13 +884,13 @@ impl Graph {
         Ok(paused)
     }
 
-    /// Pauses the unit that holds `id`, whether or not its stream has ended.
+    /// Like `pause`, but accepts a stream that has ended.
     fn pause_ended(&self, id: NodeId) -> Paused {
         self.nodes[&id].unit.pause()
     }
 
-    /// Pauses the units that hold these nodes, upstream first: a unit only gets to the end of its
-    /// batch while everything downstream of it still takes blocks.
+    /// Pauses the units of these nodes, upstream first: a unit cannot finish its batch if a paused
+    /// one below it has a full queue.
     fn pause_all(&self, ids: &[NodeId]) -> PausedSet {
         let mut roots: Vec<NodeId> = ids.iter().map(|id| self.nodes[id].unit.root).collect();
         roots.sort();
@@ -969,7 +909,7 @@ impl Graph {
     }
 
     fn spawn(&mut self, unit: &Arc<Unit>) {
-        // The threads of removed stages. They would keep their stacks until they are joined.
+        // Drop the threads of removed stages, to free their stacks.
         self.threads.retain(|thread| !thread.is_finished());
         unit.set_state(State::Running);
         let thread = thread::Builder::new()
@@ -994,7 +934,7 @@ impl Graph {
         }
     }
 
-    /// Notes that `id`, and the inline stages below it, are now part of `unit`'s tree.
+    /// Moves a node and the inline stages below it to `unit`.
     fn rehost(&mut self, id: NodeId, unit: &Arc<Unit>) {
         let entry = self.nodes.get_mut(&id).expect("edges lead to known nodes");
         entry.unit = Arc::clone(unit);
@@ -1004,7 +944,7 @@ impl Graph {
         }
     }
 
-    /// Connects `from` to `to` at a position among `from`'s edges. Both are paused.
+    /// Connects two paused nodes. `index` is the position among the edges of `from`.
     fn attach<T: Send + Sync + 'static>(
         &mut self,
         upstream: &mut Paused,
@@ -1023,14 +963,14 @@ impl Graph {
             let stats = Arc::clone(tx.stats());
             if target.unit.state() != State::Ended {
                 target.body().add_input(Box::new(rx));
-            } // Otherwise nobody will read it. It closes here, and what is sent gets discarded.
+            } // Otherwise `rx` closes here, and what is sent gets discarded.
             (Link::Queue(tx), Some(stats))
         };
         let (edge, entry) = (Edge { to, link }, EdgeEntry { to, queue: stats });
         self.splice(upstream, from, index, vec![edge], vec![entry]);
     }
 
-    /// Takes the edge from `from` to `to` out of `from`, which is paused.
+    /// Takes the edge to `to` out of `from`, which is paused.
     fn take_edge<T: Send + Sync + 'static>(
         &mut self,
         upstream: &mut Paused,
@@ -1043,13 +983,13 @@ impl Graph {
             .position(|edge| edge.to == to)
             .expect("checked by the caller");
         let entry = entries.remove(index);
-        // Both lists change together, so an edge has the same position in both.
+        // Both lists have the same order.
         let edge = output::<T>(upstream, from).edges.remove(index);
         debug_assert_eq!(edge.to, to);
         (index, edge, entry)
     }
 
-    /// Puts existing edges among those of `from`, which is paused.
+    /// Inserts existing edges into those of `from`, which is paused.
     fn splice<T: Send + Sync + 'static>(
         &mut self,
         upstream: &mut Paused,
@@ -1067,7 +1007,7 @@ impl Graph {
         let from = self.nodes.get_mut(&from).expect("checked by the caller");
         from.edges.splice(index..index, entries);
         if upstream.unit.state() == State::Ended {
-            // Its thread will not end the new edges any more.
+            // Its thread is gone.
             let unit = Arc::clone(&upstream.unit);
             self.core.finish(&unit.name, upstream.body());
         }
@@ -1084,7 +1024,7 @@ impl Graph {
         self.splice(unit, id, index, edges, entries);
     }
 
-    /// Lets go of an edge: ends its queue as detached, or gives its inline stage a unit of its own.
+    /// Lets go of an edge: closes its queue, or gives its inline stage a unit of its own.
     fn release<T: Send + Sync + 'static>(&mut self, edge: Edge<T>) {
         let Edge { to, mut link } = edge;
         link.close(End::Detached);
@@ -1106,18 +1046,14 @@ fn output<T: Send + Sync + 'static>(paused: &mut Paused, id: NodeId) -> &mut Out
     output.downcast_mut().expect("handles carry the right type")
 }
 
-/// Lets application threads push blocks into a pipeline. Made by [`Pipeline::inlet`].
-///
-/// Pushing runs inline stages connected to the inlet on the calling thread and waits while a
-/// queue is full. Dropping the inlet ends its stream, and so does [`Pipeline::remove`], which also
-/// takes it out of the graph.
+/// Lets application threads push blocks into a pipeline. Dropping it ends its stream.
 pub struct Inlet<T: Send + Sync + 'static> {
     unit: Arc<Unit>,
     core: Arc<Core>,
     data: PhantomData<fn(T)>,
 }
 
-/// The pipeline has stopped or the [`Inlet`] was removed, so it takes no more blocks.
+/// The pipeline has stopped, or the [`Inlet`] was removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stopped;
 
@@ -1130,15 +1066,13 @@ impl fmt::Display for Stopped {
 impl std::error::Error for Stopped {}
 
 impl<T: Send + Sync + 'static> Inlet<T> {
-    /// Identifies the node, for example in a [`Snapshot`].
+    /// Identifies the node in a [`Snapshot`].
     pub fn id(&self) -> NodeId {
         self.unit.root
     }
 
-    /// Sends a value or a [`Block`] into the pipeline.
-    ///
-    /// Before the pipeline starts nothing takes blocks out of the queues, so do not push more
-    /// than they hold.
+    /// Sends a value or a [`Block`]. Waits while a queue is full. Nothing empties the queues before
+    /// [`start`](Pipeline::start).
     pub fn push(&self, block: impl Into<Block<T>>) -> Result<(), Stopped> {
         if self.core.stop.load(Acquire) {
             return Err(Stopped);
@@ -1167,7 +1101,7 @@ impl<T: Send + Sync + 'static> Drop for Inlet<T> {
     }
 }
 
-/// Ends a unit that no thread runs: an inlet, or an inline stage without an upstream.
+/// Ends a unit without a thread: an inlet, or an unconnected inline stage.
 fn finish_without_thread(unit: &Unit, core: &Core) {
     unit.with_slot(|body, state| {
         *state = State::Ended;
@@ -1176,15 +1110,15 @@ fn finish_without_thread(unit: &Unit, core: &Core) {
     core.event();
 }
 
-/// A picture of a [`Pipeline`]. `Display` prints it as text.
+/// The graph at one moment. `Display` prints it.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
-    /// Every node, in the order they were added.
+    /// In the order they were added.
     pub nodes: Vec<NodeInfo>,
 }
 
 impl Snapshot {
-    /// The node behind a handle, by its `id()`.
+    /// Finds a node by its `id()`.
     pub fn node(&self, id: NodeId) -> Option<&NodeInfo> {
         self.nodes.iter().find(|node| node.id == id)
     }
@@ -1193,11 +1127,11 @@ impl Snapshot {
 /// One source, stage or inlet in a [`Snapshot`].
 #[derive(Clone, Debug)]
 pub struct NodeInfo {
-    /// The same as `id()` of its handle.
+    /// Same as `id()` of its handle.
     pub id: NodeId,
     /// The name it was added with.
     pub name: String,
-    /// The node whose thread it runs on: itself, or the one it runs inline below.
+    /// The node whose thread it runs on. Itself, unless it runs inline.
     pub thread: NodeId,
     /// Blocks received so far.
     pub blocks_in: u64,
@@ -1212,16 +1146,16 @@ pub struct NodeInfo {
 pub struct EdgeInfo {
     /// The downstream stage.
     pub to: NodeId,
-    /// The queue in between, unless the downstream stage runs inline.
+    /// `None` if the downstream stage runs inline.
     pub queue: Option<QueueInfo>,
 }
 
 /// The state of a queue in a [`Snapshot`].
 #[derive(Clone, Copy, Debug)]
 pub struct QueueInfo {
-    /// Blocks waiting in it, including those the stage is working on.
+    /// Blocks waiting or being processed.
     pub queued: usize,
-    /// How many it can hold.
+    /// The most it can hold.
     pub capacity: usize,
     /// Whether it drops blocks when it is full.
     pub lossy: bool,
@@ -1269,3 +1203,15 @@ impl fmt::Display for Snapshot {
         Ok(())
     }
 }
+
+/// A test: connecting different types does not compile.
+///
+/// ```compile_fail
+/// # use datastream_rs::*;
+/// let p = Pipeline::new();
+/// let numbers = p.stage("numbers", map(|x: Block<u32>| *x));
+/// let text = p.stage("text", map(|s: Block<String>| s));
+/// p.connect(&numbers, &text); // u32 is not String
+/// ```
+#[cfg(doctest)]
+struct TypesMustMatch;
