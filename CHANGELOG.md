@@ -13,6 +13,7 @@ A redesign around one idea: a graph of stages on plain threads that can be edite
 - `Queue` replaces `ThreadedBuffer`, `BufferOptions` and `WaitStrategy`. Queues can block or drop.
 - No `unsafe` code. The broadcast ring is gone.
 - New examples: live editing, a UDP source, and FFTs on the GPU.
+- The licence is MIT.
 - One benchmark (`just bench`) replaces the example programs and result files.
 
 ## 0.2.0

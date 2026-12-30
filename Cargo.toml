@@ -9,6 +9,7 @@ edition = "2021"
 rust-version = "1.86"
 description = "Block-based streaming pipelines on plain threads, editable while they run"
 repository = "https://github.com/SeeRich/datastream-rs"
+license = "MIT"
 
 [dependencies]
 crossbeam-utils = "0.8"

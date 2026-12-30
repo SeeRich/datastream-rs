@@ -97,7 +97,7 @@ pipeline.connect_with(&source, &display, Queue::lossy(8))?;
 ```
 
 If a stage returns an error or panics, the pipeline stops and `wait` returns the error together with
-the name of the stage.
+the name of the stage. None of the methods of that stage is called again.
 
 ### Thread or inline?
 
@@ -117,8 +117,8 @@ let gain: Gain = pipeline.remove(&gain)?;    // source -> sink, and the stage is
 
 An edit pauses only the threads it concerns, at the end of their current blocks. Blocks that are
 queued for a removed stage are processed before it goes, and its `finish` pushes what it still
-holds. An edit that makes no sense, such as closing a loop, returns an `EditError` and changes
-nothing.
+holds. The connection that takes its place is lossy if one of the old ones was. An edit that makes no
+sense, such as closing a loop, returns an `EditError` and changes nothing.
 
 `Pipeline` is `Sync`, so a GUI or control thread can edit it. Stage code cannot edit the pipeline it
 runs in, because it would wait for itself. It can call `stop` and `snapshot`, and use other pipelines.
@@ -137,7 +137,8 @@ do that with a trait of your own. Names need not be unique. `id()` of a handle t
 
 A pipeline runs once. `wait` returns when the streams of all sources and inlets have ended and every
 block has been processed. An inlet's stream ends when the `Inlet` is dropped, so do that before you
-wait. `stop` ends all of them. Before `start`, `wait` returns at once.
+wait. `stop` ends all of them. Before `start`, `wait` returns at once, and nothing empties the queues,
+so do not push more into an inlet than they hold.
 
 ## Examples
 
@@ -219,3 +220,7 @@ just ci          # all of the above
   afterwards. The running path pays one relaxed atomic load for this.
 - When an edit moves a stream to another queue, the consumer empties the old one first. That keeps
   the order.
+
+## License
+
+[MIT](https://github.com/SeeRich/datastream-rs/blob/HEAD/LICENSE)
